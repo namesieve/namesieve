@@ -6,4 +6,4 @@ This repository is a placeholder. The code comes later.
 
 ## License
 
-[EUPL 1.2](LICENSE)
+[GNU AGPL 3.0](LICENSE) (`AGPL-3.0-only`)
