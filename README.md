@@ -1,6 +1,6 @@
-# namesieve
+# namesieve™
 
-namesieve: yet another name filter
+namesieve™: yet another name filter
 
 This repository is a placeholder. The code comes later.
 
