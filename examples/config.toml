@@ -1,0 +1,127 @@
+# Example config with every section and key. All names and addresses are examples.
+
+[dns]
+# Each address serves UDP and TCP. An IPv6 address takes IPv6 only.
+listen = ["0.0.0.0:53", "[::]:53"]
+# DNS over TLS for clients. PEM files, relative to this file.
+# tls_listen = ["0.0.0.0:853", "[::]:853"]
+# tls_certificate = "server.pem"
+# tls_key = "server.key"
+# Sign local_domain with DNSSEC. Make the key: namesieve zone-key zone.key home.example
+# zone_key = "zone.key"
+upstreams = ["tls://192.0.2.53", "192.0.2.54:5353"]
+# Clients of other networks get no reply. The default is loopback, private and link-local
+# addresses. A list here replaces it, so add the public IPv6 prefix of the home to all of them.
+allow_clients = ["127.0.0.0/8", "::1", "192.0.2.0/24", "fd00::/8", "fe80::/10", "2001:db8:1::/48"]
+# UDP replies to one IPv4 address or IPv6 /64 in a second. Above it, the client must use TCP. 0 disables the limit.
+udp_replies_per_second = 200
+# Unknown names in this domain do not go upstream. Short records get this domain.
+local_domain = "home.example"
+# Answers in the cache. 0 disables it.
+cache_size = 10000
+# Seconds that an expired answer stays in use while a new one comes. 0 disables it.
+serve_stale_seconds = 3600
+# Validate the answers with DNSSEC.
+dnssec = true
+# Block an answer with a private address for a public name (DNS rebinding).
+rebind_protection = true
+# Domains that can have private addresses, with all names below them. For example, Plex needs "plex.direct".
+rebind_allow = ["lan.example.com"]
+
+# The last good copy of each list that has a url.
+# Prometheus metrics at /metrics. There is no password.
+[metrics]
+listen = "127.0.0.1:9153"
+
+# One JSON line on standard output for each query.
+[log]
+queries = true
+
+[downloads]
+directory = "list-cache"
+interval_seconds = 86400
+start_wait_seconds = 30
+
+[leases]
+source = "pihole"
+url = "http://pihole.example/api"
+password_file = "/run/secrets/pihole"
+interval_seconds = 30
+
+# Send LAN names and PTR queries to the DHCP server. Off without this section.
+# See "Forward the LAN to the DHCP server" in docs/design.md.
+[[forwards]]
+server = "192.0.2.1"                              # port 53 by default
+domains = ["home.example"]                        # these domains and all names below them
+networks = ["192.0.2.0/24", "198.51.100.0/24"]    # PTR queries for these addresses
+
+# A second instance. The two copy the lights-out changes and compare their configs and lists.
+# See "Sync between two instances" in docs/design.md.
+# [peer]
+# listen = "192.0.2.2:8853"
+# address = "192.0.2.3:8853"
+# certificate = "own.pem"
+# key = "own.key"
+# peer_certificate = "peer.pem"
+# interval_seconds = 30
+
+# Install new releases, with `namesieve update` from deploy/systemd/namesieve-update.timer.
+# See "Updates" in docs/design.md. Without [peer], remove `order`.
+# [update]
+# token_file = "/etc/namesieve/github-token"  # can only read the repository
+# release_directory = "/var/lib/namesieve-release"  # or the files of a release, and not token_file
+# order = "first"                             # or "second"
+# after_hours = 24                            # how long the first one runs a version before the second
+# check_allowed = "example.org"               # must have an address
+# check_blocked = "ads.example.com"           # must be blocked
+# check_local = "nas.home.example"            # must have an address
+# pin = "0.1.50"                              # stay on this version, also if it is older
+
+[special_domains]
+mozilla_canary = true
+icloud_private_relay = true
+designated_resolver = false
+
+[groups.default]
+# A group with `lights_out = true` gets only the names that its allow rules and lists permit.
+[groups.adults]
+
+[[clients]]
+match = "02:00:00:00:00:01"
+groups = ["adults"]
+
+[[clients]]
+match = "192.0.2.0/28"
+groups = ["default", "adults"]
+
+[[lists]]
+url = "https://lists.example/hosts"
+groups = ["default", "adults"]
+
+[[lists]]
+path = "lists/allow.txt"
+action = "allow"
+groups = ["adults"]
+
+[[rules]]
+action = "deny"
+regex = '(\.|^)blocked\.example$'
+groups = ["default"]
+
+[[rules]]
+action = "allow"
+exact = "ok.example"
+groups = ["default", "adults"]
+
+[[records]]
+name = "nas.home.example"
+ip = "192.0.2.10"
+
+[[records]]
+name = "files.home.example"
+cname = "nas.home.example"              # or txt = "...", or srv = { port = 445, target = "..." }
+# mx = "10 mail.home.example."          # also caa, https, svcb, tlsa, sshfp
+
+[[records]]
+name = "*.apps.example"                 # all names below apps.example
+ip = "192.0.2.11"

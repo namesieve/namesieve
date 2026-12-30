@@ -1,0 +1,13 @@
+# To stop the updates: systemctl disable --now namesieve-update.timer namesieve-update.path
+[Unit]
+Description=Look for a new release of namesieve
+
+[Timer]
+OnCalendar=hourly
+# If a power loss stopped an update, repair it soon.
+OnBootSec=2min
+RandomizedDelaySec=5min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

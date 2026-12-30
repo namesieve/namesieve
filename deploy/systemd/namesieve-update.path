@@ -1,0 +1,11 @@
+# See "Source of the releases" in docs/design.md. Only for `update.release_directory`.
+# To stop the updates: systemctl disable --now namesieve-update.timer namesieve-update.path
+[Unit]
+Description=Look for a delivered release of namesieve
+
+[Path]
+PathChanged=/var/lib/namesieve-release/SHA256SUMS.sig
+Unit=namesieve-update.service
+
+[Install]
+WantedBy=multi-user.target

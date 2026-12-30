@@ -1,0 +1,652 @@
+# namesieve v1 design
+
+Status: approved. The block decisions were corrected after a check of the Pi-hole source.
+
+Items marked **(proposal)** are design choices that are not confirmed.
+
+## Intent
+
+Replace the Pi-hole DNS filter with a small Rust service. The goals are:
+
+- Rust, for memory safety.
+- Declarative configuration.
+- Prometheus metrics, so that Grafana replaces the Pi-hole UI.
+- No web UI.
+- The same block list results as Pi-hole.
+
+This is a hobby project. It must still be safe for a home network that depends on it.
+
+## Goals
+
+1. Give the same block decision as Pi-hole for the same lists, rules, client and domain.
+2. Read all policy from one file that is kept in git.
+3. Show why a domain is blocked, from the CLI and from the log.
+4. Continue to answer queries when a list download or the lease source fails.
+
+## Non-goals for v1
+
+- A DHCP server. Pi-hole continues to serve DHCP.
+- A Terraform provider or a write API.
+- A web UI.
+- DoH service to clients.
+- Deployment and cutover. They get a separate design.
+
+## Anti-goals
+
+- A bad config file or a failed download stops DNS.
+- A lease problem gives a device a less strict tier than it must have.
+- Real household names, MAC addresses or query logs enter this repo. Test data is synthetic.
+
+## Approaches
+
+| Approach | Trade-off | Result |
+|---|---|---|
+| Blocky (Go) | Works now. It matched Pi-hole in a test, but it cannot match clients by MAC address. | Not chosen |
+| Rust daemon on the `hickory-dns` libraries | We own the filter and the policy. The libraries own the DNS protocol. | **Chosen** |
+| Full DNS server in Rust | We also write the protocol code, with no gain for the goals. | Not chosen |
+
+The design is a Rust service. The use of `hickory-dns` is a **(proposal)**. The stable version on 2026-12-25 is 0.26.4.
+
+## Structure (proposal)
+
+One Cargo workspace with two crates:
+
+- `namesieve-core`: list parser, rule engine, config model. It has no network code, so tests are fast.
+- `namesieve`: the daemon and the CLI in one binary.
+
+Query path:
+
+1. Find the client: source IP address, then MAC address, then groups.
+2. Answer from local DNS records if a record exists.
+3. Decide on the queried name. If it is blocked, return `0.0.0.0` or `::`.
+4. Answer from the cache, or forward the query to an upstream server.
+5. Unless the name is allowed, decide on each CNAME, HTTPS and SVCB target in the answer. Block the answer if a target is blocked.
+6. Write the metrics and the log entry.
+
+The cache holds upstream answers, not decisions, because tiers share the cache.
+
+### CLI
+
+- `namesieve serve`: start the daemon.
+- `namesieve check <config>`: validate a config file. The exit code is not zero after an error. Each command that reads the config prints a warning for a client subnet with host bits.
+- `namesieve update --config <file>`: install a newer release (see "Updates"). `--force` does not ask the peer, and tries a version again that was not healthy.
+- `namesieve explain <domain> --client <ip|mac>`: show the decision and the list or rule that caused it. For a blocked query, show the reply type.
+- `namesieve compare --pihole <url> --config <file> <names>`: compare decisions and client groups with a live Pi-hole. The names file has one domain on each line. `--password-file` gives the password of the Pi-hole API. The exit code is not zero after a difference.
+
+## Configuration (proposal)
+
+The format is TOML. The daemon reloads on `SIGHUP`. It validates the full file first, and keeps the old config after an error.
+
+```toml
+[dns]
+listen = ["0.0.0.0:53"]
+upstreams = ["tls://9.9.9.10"]
+
+[leases]
+source = "pihole"
+url = "http://pihole.example/api"
+password_file = "/run/secrets/pihole"   # optional
+ca_file = "pihole-ca.pem"               # optional
+record_domains = ["lab.example"]        # optional, see "Local DNS records of Pi-hole"
+
+[[forwards]]                            # optional, see "Forward the LAN to the DHCP server"
+server = "192.0.2.1"
+domains = ["home.example"]
+networks = ["192.0.2.0/24"]
+
+[peer]                                  # optional, see "Sync between two instances"
+listen = "192.0.2.2:8853"
+address = "192.0.2.3:8853"
+certificate = "own.pem"
+key = "own.key"
+peer_certificate = "peer.pem"
+
+[update]                                # optional, see "Updates"
+token_file = "/etc/namesieve/github-token"
+order = "first"
+check_allowed = "example.org"
+check_blocked = "ads.example.com"
+check_local = "nas.home.example"
+
+[groups.default]
+[groups.adults]
+
+[[clients]]
+match = "02:00:00:00:00:01"             # MAC address, IP address or subnet
+groups = ["adults"]
+
+[[lists]]
+name = "hosts"                          # optional, for the logs and the metrics
+url = "https://lists.example/hosts"
+groups = ["default", "adults"]
+
+[[rules]]
+action = "deny"
+regex = '(\.|^)example\.com$'
+groups = ["default"]
+
+[[records]]
+name = "nas.home.example"
+ip = "192.0.2.10"
+
+[[records]]
+name = "files.home.example"
+cname = "nas.home.example"              # or txt = "...", or srv = { port = 445, target = "..." }
+# mx, caa, https, svcb, tlsa and sshfp take the zone file form:
+# mx = "10 mail.home.example."
+
+[[records]]
+name = "*.apps.example"                 # all names below apps.example
+ip = "192.0.2.11"
+```
+
+## Block decisions
+
+Pi-hole is the reference. Where this text and Pi-hole v6 differ, Pi-hole is correct. This section was checked against the FTL v6.9.1 source.
+
+List formats:
+
+- Hosts files and plain domains: each entry matches the exact name.
+- ABP `||domain^` in a block list: the entry matches the domain and all its subdomains.
+- ABP `@@||domain^` in an allow list: the entry matches the domain and all its subdomains. In a block list, this entry is not valid.
+- An entry that is not valid is counted and ignored. The daemon warns if a list has no usable entries.
+
+A list has the action `block` or `allow`. The default is `block`.
+
+The first match in this order decides:
+
+1. Allow rule, exact or regex: allow the query.
+2. Special domain: block the query.
+3. Exact deny rule: block the query.
+4. Allow list: allow the query.
+5. Block list: block the query.
+6. Deny regex rule: block the query.
+7. No match: continue.
+
+Lights out is a mode of a group (`lights_out = true`). Pi-hole does not have it. For a client in such a group, a query with no allow match is blocked at step 7. So are its CNAME targets, because only an allowed name goes upstream. If one group of a client is in lights out, the client is in lights out. Local records and device names still answer.
+
+`namesieve lights-out --config <file> --enable <group>` (or `--disable`) changes the running server at once. The switch is saved in `downloads.directory` and has priority over the config, also after a restart. Without a flag, the command shows all groups. With a peer, the change goes to the second instance too. The command uses the socket `control.sock` in that directory, which only the user of `serve` can open. If the saved file is damaged, `serve` logs a warning and the config decides, so that DNS stays up.
+
+If step 1 or step 4 allows a name, the daemon does not check the CNAME targets of that query. If there is no match, it checks each CNAME target with the same order. An allowed target stops the checks.
+
+If no CNAME target has a match, the daemon also checks the target of each HTTPS and SVCB record, each on its own. One blocked target blocks the full answer. Pi-hole v6.9.1 does not check these targets. Without this check, a tracker can use such a record in place of a CNAME, and give its addresses as hints.
+
+Special domains, each with a config switch that is on by default:
+
+| Domain | Reply | Purpose |
+|---|---|---|
+| `use-application-dns.net` (A and AAAA only) | NXDOMAIN | Tells Firefox not to use DoH by default |
+| `mask.icloud.com`, `mask-h2.icloud.com` | NXDOMAIN | Stops iCloud Private Relay, which bypasses the filter |
+| `resolver.arpa` and its subdomains | NODATA | RFC 9462 |
+
+Client policy:
+
+- A client gets the lists and rules of all its groups.
+- An IP address or subnet entry has priority over a MAC address entry. The longest subnet prefix has priority. The groups of two entries are not combined.
+- A client that is not listed gets the `default` group only. A listed client does not get `default` unless the config says so.
+
+Known differences from Pi-hole:
+
+- No client match by host name, and no `_esni.` check.
+- The Rust `regex` crate does not support back-references. `check` rejects them.
+- `check` rejects the Pi-hole extensions `;querytype`, `;reply` and `;invert`.
+
+## Dependencies
+
+Each dependency is pinned by a hash. A name or version alone is not sufficient.
+
+| Dependency | Pin |
+|---|---|
+| Rust crates | `Cargo.lock` checksum. Only crates from crates.io: no `git` sources, because they have no checksum. |
+| Python packages (tests) | `uv.lock` hashes |
+| Container images | `tag@sha256:digest`, in the `Makefile` |
+| Rust tools (`clippy`, `rustfmt`) | SHA-256 of each archive, in `scripts/ci/rust-tools.sha256` |
+
+- Builds and tests use the lock files as they are (`cargo --locked`, `uv sync --locked`).
+- A tool that is not in a lock file or an image does not run in a build.
+- Change a lock file only with `make lock`. Audit it for CVEs after each change.
+
+## Lists
+
+`serve` reads the lists that have a `path` and the last good copy of each list that has a `url`. If each list has a copy, it listens at once and downloads in the background. If a list with a `url` has no copy, it first tries one download of each list. It waits at most `downloads.start_wait_seconds`, then listens.
+
+| Item | Value |
+|---|---|
+| `downloads.directory` | `list-cache`, relative to the config file. One file for each URL. |
+| `downloads.interval_seconds` | 86400 |
+| `downloads.start_wait_seconds` | 30. With 0, `serve` does not wait. |
+| After a failed download | The next try is after 300 seconds, or after the interval if it is shorter. |
+| Good copy | A download with at least one usable entry. An error reply, a web page or an empty list does not replace the copy. |
+| Much smaller list | A download with less than half the entries of the copy does not replace it for 7 days after the last good download. This does not apply to a copy with fewer than 100 entries. The next try is after the interval. |
+| Panic in a pass | The downloader writes the cause and tries again, the same as after a failed download. |
+| New index | Built in the background from all lists, then used in one step. Lists with a `path` are read again. |
+| Much larger list | A download with more than 100000 entries and more than 4 times the entries of the copy does not replace it for the same 7 days. |
+| Limits of one list | 120 seconds, 64 MiB, 2 million entries, and 48 MiB of names |
+| Limits of all lists | 4 million entries and 96 MiB of names. If the lists do not fit together, the smaller ones come first, so that a very large list cannot push them out. Two or more very large lists can still push out a good list that is larger than each of them. |
+| List above a limit | A download does not replace the copy. A file or copy is not used, and `serve` starts without it and writes a warning. |
+| HTTPS | The server certificate must chain to a public root. A URL with `http` gives a warning, because the network can change the list. |
+
+Before the first successful download, a list with a `url` blocks nothing. In that state the next try after a failed download is after 10 seconds. The time doubles for each try, up to 300 seconds or the interval. After a list that is too large, the next try is after the interval.
+
+A host that uses only its own `namesieve` cannot find the list servers before `namesieve` listens. The first try then fails, and the next try succeeds.
+
+A typical set of lists has about 1.9 million entries. With 4 million entries, `serve` used 336 MiB at the peak of an update and 150 MiB after it. The memory of the cache is not in these values.
+
+## Client identity from Pi-hole DHCP
+
+The Pi-hole v6 API supplies two read-only sources for the devices:
+
+- `GET /api/dhcp/leases`: MAC address, IP address, host name and expiry time.
+- `GET /api/config/dhcp`: static reservations in `dhcp.hosts`.
+
+Facts:
+
+- Only one Pi-hole serves DHCP. A Pi-hole that does not serve DHCP can have old leases, so do not read them.
+- A lease can be only a few minutes long, so read the leases often.
+- The API can work with or without a password. The design supports both.
+
+Behavior:
+
+1. Read both sources at startup, and then every `leases.interval_seconds` (30). Without a copy, `serve` waits at most 5 seconds for the first read before it listens.
+2. If an unknown IP address sends a query, request one early read. Limit early reads to one every 5 seconds.
+3. An active lease has priority over a static reservation for the same IP address.
+4. If the API fails, keep the last map in memory and on disk. Remove each entry 10 minutes after its lease expires. A reply with more than 10,000 leases, or with more than 20,000 fields in the reservations, is also an error.
+5. If no entry exists, use the `default` group. Make this group the strictest tier.
+6. A device name answers A, AAAA and PTR, also with `dns.local_domain` appended. A local record has priority. A name with a dot from a device is ignored.
+7. A device selects its own name, so the name of a lease is ignored, with a warning, in these cases:
+   - A reservation has the name, and it is not for this device. The MAC addresses must be equal. If one of the two has no MAC address (a reservation by client identifier, or a DHCPv6 lease), the address must be equal. A reservation with a full name counts with its first label, as in dnsmasq.
+   - A record has the name, also with `dns.local_domain` appended, and the lease does not have an address of the record.
+   - A wildcard record with an address or a CNAME includes the name, with the same rules. If not, a guest could take the name of a service behind a reverse proxy.
+   - The name is `wpad`, `isatap` or `localhost`, the local domain itself, or `ns` with `dns.zone_key`.
+
+   The name of a reservation comes from the administrator, so it has priority over a wildcard. With a wildcard directly below `dns.local_domain`, only devices with a reservation have a name.
+
+The copy of each reply is in `downloads.directory`. `explain` with an IP address reads it. The copies have the devices of the home, so only the user of `serve` can read the files that `serve` writes (mode 0600). `serve` makes the directory with mode 0700, but does not change a directory that exists. It corrects the modes of its files at each start and reload. `serve` and `check` write a warning if each local user can read `dns.zone_key`, `dns.tls_key` or `leases.password_file`. With `leases.password_file`, `namesieve` logs in (`POST /api/auth`) and keeps the session. After a failed login, the next login is after 60 seconds. The time doubles for each failure, up to 15 minutes.
+
+With an `https` URL, `leases.ca_file` can give a private CA. `namesieve` then trusts only that CA. Pi-hole v6 has no post-quantum exchange (see TLS), so it works only with `http`. The host in the URL must be a name in the certificate. A password with an `http` URL gives a warning. `compare` uses `leases.ca_file` also.
+
+Known limits:
+
+- A device with a manual IP address has no lease. Configure it by IP address.
+- Two devices without a reservation can have the same name. The name then has the addresses of both.
+- While the API fails, an expired lease keeps its groups for 10 minutes. A new device that gets the same address in that time gets those groups.
+- A `dhcp.hosts` line with two MAC addresses gives a name, but no group.
+- A DHCPv6 lease has no MAC address in the API. If a reservation has the name but not the IPv6 address of the device, the name has no AAAA record.
+- A device whose record has only an IPv4 address loses the name of its DHCPv6 lease. A device with a record without an address, such as `sshfp`, loses its lease name. A reservation with the MAC address and the name corrects both.
+- A `dhcp.hosts` line with a client identifier and a name, but no address, does not protect the name.
+- A device that changes its private MAC address becomes unknown. Pi-hole has the same limit.
+- A new device can get the `default` tier for its first queries.
+- DHCP continues to use dnsmasq, which is C code. The lease source is one Rust trait, so another DHCP server can replace it later.
+
+### Local DNS records of Pi-hole
+
+`namesieve` also reads `GET /api/config/dns`: the records in `dns.hosts` and `dns.cnameRecords`. Other tools, such as `external-dns`, write names there. It reads them together with the leases and keeps a copy on disk in the same way. It never writes to Pi-hole. `leases.records = false` turns this off.
+
+- The order for a name is: a record of the config, a record of Pi-hole, a reservation, a wildcard, a lease. A lease cannot take the name of a record.
+- A name without a dot also answers with `dns.local_domain` appended.
+- The API uses `http`, so a person on the network can change the reply. Thus only a name without a dot, a name in `dns.local_domain` and a name in `leases.record_domains` is used. Other entries are ignored, with a warning.
+- With an address record for only IPv4 or only IPv6, a device with a reservation for the same name adds its address of the other kind.
+- A reply with more than 10,000 names is an error, and the old records stay.
+- An entry that is not valid is ignored, with a warning. The others stay. A reply without the two lists is an error, and the old records stay. An empty list removes the records.
+- The records do not expire while Pi-hole is down.
+- A CNAME loop between the config and Pi-hole gets SERVFAIL.
+- `compare` shows the records that the config replaces or refuses.
+
+## Serve
+
+`serve` answers each query from the first source that has an answer:
+
+1. A local record. The reply has the AA flag and TTL 0. A type without an address gets no data (NODATA). The query does not go upstream. A record without a dot also answers with `dns.local_domain` appended, the same as `dns.expandHosts` of Pi-hole. This includes a wildcard such as `*.apps`. A CNAME or SRV target without a dot gets `dns.local_domain` too, except `localhost`. A name with a trailing dot (`nas.`) is complete: it does not get `dns.local_domain`. This is the form of a root name in a zone file. A name in a record, also a complete one, has at most 253 characters (a longer name does not fit in a DNS message). If a name is too long with `dns.local_domain` appended, `check` rejects the config. Names from the Pi-hole API do not use the trailing dot rule.
+   A record is `ip`, `cname`, `txt`, `srv`, `mx`, `caa`, `https`, `svcb`, `tlsa` or `sshfp`. The last six take the zone file form, the text that `dig` prints. A name in such a value is complete: `local_domain` is not added. Put `;`, `(` and `)` in quotes. A name `*.domain` answers all names below the domain, not the domain itself. An exact record has priority over a device name, and the name of a reservation over a wildcard. A wildcard has priority over the name of a lease (see "Client identity from Pi-hole DHCP"). The nearest wildcard wins, also below a name that has its own record. A wildcard under `arpa` is an error. An exact name without an address or CNAME record keeps its other types: they resolve the same as without the record, and a name at home has no data for them. The record also takes the name from a lease without a reservation.
+   A CNAME record is the only record of its name. The reply follows local records. The upstream resolves a target that is not local. The lists and lights out do not apply to the target. `check` rejects a CNAME loop, and a chain of more than 16 local CNAME records.
+   A PTR query for the address of a local record gets the name of the first record with that address.
+2. A PTR query for a private address: NXDOMAIN, the same as `dns.bogusPriv` of Pi-hole. It does not go upstream. With a `[[forwards]]` network, the DHCP server answers it (see "Forward the LAN to the DHCP server"), after the block decision.
+3. A block decision. A null address reply has TTL 2, the same as Pi-hole.
+4. NXDOMAIN for a name that stays at home: a name in `dns.local_domain`, or an A or AAAA query for a name without a dot (`dns.domainNeeded` of Pi-hole). Pi-hole has this rule off by default. Here it is always on, because a plain name has no meaning outside the home. A forward for the domain replaces this NXDOMAIN with the answer of the DHCP server. A device selects its own name, and this can be `com`. So DS, DNSKEY, NS and SOA queries for a plain device name go to the upstream.
+5. The cache.
+6. An upstream server.
+
+An answer from step 5 or 6 also has its CNAME, HTTPS and SVCB targets checked for the client, unless an allow match permits the name (see "Block decisions"). A blocked target gives the block reply for the queried name.
+
+An answer from step 5 or 6 must not have a private address (`dns.rebind_protection`, on by default). If not, a web page could point its own name at a device at home, and then read from it (DNS rebinding). The whole answer is blocked, with NODATA and the reason `private address in the answer`.
+
+- Private is: loopback, RFC 1918, link-local, site-local, unique local, shared (`100.64.0.0/10`) and `0.0.0.0/8`, `::`. An IPv4 address in a mapped, compatible, NAT64 (`64:ff9b::/96`) or 6to4 address counts, and the local NAT64 network `64:ff9b:1::/48` is private. The address hints of HTTPS and SVCB records count too.
+- `0.0.0.0` does not pass, because some systems connect it to the host itself. An upstream that blocks a name with `0.0.0.0` thus gives NODATA.
+- An allow match does not disable this check. `dns.rebind_allow` has the domains that can have private addresses, with all names below them. The name of the query must be in it. A CNAME target is not sufficient, because an attacker can point an alias at a permitted name.
+- Some known names have such an address, and need an entry: `plex.direct` for Plex at home, and the block lists of mail filters, which answer with `127.0.0.x`.
+- Local records and device names are not checked. If a local CNAME record has a target on the internet, the target is the name of the query to the upstream, so the target must be in `dns.rebind_allow`.
+- The cache holds the answer as it came. The check is for each reply, also with the CD flag.
+
+| Item | Value |
+|---|---|
+| `dns.local_domain` | No default |
+| `localhost` | 127.0.0.1 and ::1, also for PTR. A local record replaces them. |
+| Cache size, `dns.cache_size` | 10000 answers. 0 disables the cache. |
+| Cache memory | 8 KiB for each answer of `dns.cache_size` on average, so 78 MiB by default. The size of an answer is an estimate for the worst case. At the limit, the answers that expire first leave. |
+| Largest cached answer | 4096 bytes of records, without name compression. A larger answer goes to the client, but not to the cache. With a `dns.cache_size` of less than about 100, the memory limit can make this smaller. |
+| Expired answers, `dns.serve_stale_seconds` | 3600 seconds, as in Pi-hole. The reply has a TTL of 0, and one query to the upstream gets a new answer. A failed query keeps the old answer, also when it fails DNSSEC validation. An expired reply never has the AD flag. A client with the DO flag does not get an expired answer whose signatures are past their validity time. `namesieve_cache_stale_hits_total` counts the hits that had expired. The maximum is 86400 seconds. 0 disables this. |
+| Cache key | Name (lower case) and type |
+| Queries that wait for an upstream | 150 at most, also across a reload. More get REFUSED, the same as dnsmasq. |
+| Queries of one client that wait for an upstream | 100 at most for one IPv4 address or IPv6 /64, also across a reload. More get REFUSED. One client with pipelined connections cannot use all 150. A browser asks for A, AAAA and HTTPS for each name, so 30 names on a cold cache are 90 queries. With 100, one busy client resolves normally and 50 slots stay for the others. All hosts of an IPv6 /64 share the limit. A loopback client has no limit of its own, because a local forwarder asks for all the clients behind it. The total limit still holds for it. A forwarder that is not on loopback has one limit for all its clients. A lookup in the cache does not use a slot. |
+| Upstream response code | NOERROR, NXDOMAIN and REFUSED go to the client. Others become SERVFAIL. |
+| EDNS version | Only version 0. Others get BADVERS. |
+| `SIGHUP` | Reads the config, the lists and the leases again, and empties the cache. After an error, the old config stays. A change of `dns.listen` or `dns.tcp_connections` needs a restart. |
+| Cached replies | Answers, NXDOMAIN and NODATA. A negative reply needs an SOA record. A CNAME chain to nothing uses the negative TTL. |
+| Longest cache time | 86400 seconds. The TTLs in a cached reply are not longer than its cache time. |
+| Upstream address | IP address. The default port is 53, or 853 with `tls://`. |
+| DoT certificate | It must name the IP address of the server. |
+| Upstream failure | SERVFAIL, if there is no expired answer. It is not cached. |
+| Largest UDP reply | 1232 bytes. A larger reply is truncated, so the client uses TCP. |
+| Idle TCP connection | 10 seconds after the last query, then the replies in work |
+| Queries of one TCP or DoT connection | At most 16 in work at the same time. The replies can change their order (RFC 7766). |
+| TCP connections, `dns.tcp_connections` | 150 for TCP and 150 more for DoT. At the limit, the connection that is idle for the longest time closes, and the new client gets its place. Idle means that no complete query is in work. If all have a query in work, the new connection closes at once. |
+| TCP connections of one client | 16 for one IPv4 address or IPv6 /64, for TCP and for DoT. At the limit, the oldest idle connection of the same address or /64 closes. If all 16 have a query in work, the new connection closes at once. All devices of a home can share one IPv6 /64, so a device with 16 slow queries can keep the others from TCP and DoT for that time. A flood of new connections from the same address or /64 can also do this, most of all to DoT. |
+| Permitted clients, `dns.allow_clients` | Addresses and subnets. The default is loopback, private IPv4 (RFC 1918), link-local, and unique local IPv6 (`fc00::/7`). A list replaces the default. An empty list is an error. |
+| Client that is not permitted | No reply to UDP. A TCP or DoT connection is closed at once. `namesieve_clients_refused_total` counts them by protocol, without the address. |
+| UDP replies, `dns.udp_replies_per_second` | 200 to one IPv4 address or IPv6 /64, for each listen address. A client can use the replies of 5 seconds at once. Above the limit, the reply is truncated and has no answer, so that a real client uses TCP. `namesieve_udp_limited_total` counts them. 0 disables the limit. |
+| A listener that stops | `serve` exits with an error, so that the supervisor restarts it. |
+
+An IPv6 listen address takes IPv6 only. List an IPv4 address too.
+
+A home with public IPv6 addresses must add its prefix to `dns.allow_clients`. If a `clients` entry has an address that is not permitted, `check` and `serve` write a warning. The networks prevent an open resolver, and the reply rate limits an attack on another host through false source addresses. They do not replace the firewall. A query above the reply rate is not in the query log. All hosts of an IPv6 LAN share one /64, so one busy host can send the others to TCP.
+
+A UDP reply uses the address that got the query, also on a wildcard address (`0.0.0.0` or `[::]`).
+
+### Forward the LAN to the DHCP server
+
+`[[forwards]]` sends the names of the LAN and the PTR queries of the VLANs to the DHCP server. The leases that `namesieve` reads are up to 30 seconds old, and a DHCP server without the Pi-hole API has no names there. The option is off by default.
+
+```toml
+[[forwards]]
+server = "192.0.2.1"                           # IP or IP:port, port 53 by default
+domains = ["home.example"]                     # these domains and all names below them
+networks = ["192.0.2.0/24", "198.51.100.0/24"] # PTR queries for the addresses of these networks
+```
+
+- More than one `[[forwards]]` is possible. The longest domain and the smallest network win. A PTR query needs a complete name, so a small network such as `198.51.100.64/26` works.
+- The order in "Serve" stays. A local record, a record of Pi-hole and a lease answer first. The forward replaces only the NXDOMAIN of step 2 (PTR) and of step 4 (a name in `dns.local_domain`). A block decision comes before the forward, also for a PTR query.
+- A name of a forwarded domain never goes to `dns.upstreams`, also if it is not in `dns.local_domain`. A name that the DHCP server does not know gets its NXDOMAIN.
+- An A or AAAA query for a name without a dot goes to the server with `dns.local_domain` appended, if that domain is in `domains`. The reply has the name of the query.
+- A name that the lease rules refuse (see "Client identity from Pi-hole DHCP") stays NXDOMAIN and does not go to the server. If not, a guest device could take the name through `dnsmasq`. These names are refused: `wpad`, `isatap`, `localhost`, `ns` with `dns.zone_key`, `dns.local_domain` itself, a name that a record or a wildcard keeps, and a name that a reservation gives, also when the device is offline and the reservation has no address. A PTR query for the address of a lease that these rules ignore is refused too. A name that a record keeps has NODATA for a type without data, if the record exists, and NXDOMAIN if not. A name of this kind is refused also when the owner gave it to a device. Use a local record for it.
+- Limits of this protection: a reserved name is kept only as `nas` and `nas.<dns.local_domain>`, not in another forwarded domain. Without `[leases]`, or before the first read, the reservations are not known. A new guest lease can show in a PTR answer for up to 30 seconds, until the next read.
+- The answer can have a private address: the check of `dns.rebind_protection` does not apply. DNSSEC does not apply: these zones are not signed.
+- The cache keeps the answer for its TTL. An expired answer is not used (`dns.serve_stale_seconds` does not apply). Queries to the DHCP servers have their own slots, with the same limits as the upstreams (150 in all, 100 for one client, see "Serve"), so that a server that is down cannot use the slots of the upstreams. More get REFUSED.
+- If the server does not answer in 1 second, or answers with an error, the reply is NXDOMAIN, the same as without a forward. SERVFAIL would be a problem: many clients add the LAN domain to an external name, and `musl` stops at the SERVFAIL and does not ask for the external name. The cache does not keep this NXDOMAIN. A query has two tries, because one packet can get lost. With the second try, `namesieve` also asks for the PTR record of the address of the server. If the server answers neither, it is down: it gets no query for 10 seconds, so clients do not wait. A server that is silent for one name only stays in use. Records and leases still answer.
+- The queries have the results `lan`, `lan_cached` and `lan_failed` in the metrics and the query log, so that a DHCP server that is down does not look like a failed upstream (`failed`). The latency has the source `lan`.
+- `check` and `serve` reject: a server that is an address of `dns.listen` (a loop, also `127.0.0.1` with a wildcard address), a network that has a public address, a forward without a domain and a network, an empty entry, the same domain or network two times, a network that is not inside one private block (`0.0.0.0/0` is an error), and a domain that is in `dns.local_domain` or above it when `dns.zone_key` is set. The loop check compares only the addresses in `dns.listen`: a server with the own LAN address of this host, with the listen address `0.0.0.0`, is a loop that `check` does not find.
+- The peers compare the forwards as part of the config hash. `explain` shows the server of a name or an address.
+- `SIGHUP` reads the forwards again. A plain server uses UDP, and TCP for a truncated reply.
+- The log line `the server ... of [[forwards]] is down` shows the address of the server. Known limit: for a network error, the line says `upstream query failed`.
+- The DHCP server must not send these domains to its own upstream, or an unknown name goes out of the house (`dnsmasq`: `local=/home.example/`). `namesieve` does not check this.
+
+## Sync between two instances
+
+Two instances must give the same answers. `[peer]` connects them. Without this section, nothing changes. The two are equal: there is no primary.
+
+| Data | How it stays the same |
+|---|---|
+| `lights-out` switches | The peers exchange them. |
+| Config | The deployment writes the same file to both. The peers compare a hash. |
+| Lists | Each instance downloads its own. The peers compare a hash of each list. |
+| Leases and LAN names | Each instance reads them from Pi-hole. |
+
+An instance does not take lists, leases or records from its peer. It keeps its own copies on disk, so a failed download or a stopped Pi-hole does not remove data that it had. Thus a bad peer can change only the switches. Query logs, metrics and the cache stay local.
+
+The config hash does not include the settings of one host: `[peer]`, `[update]`, `[metrics]`, `[log]`, `[downloads]`, and in `[dns]` the listeners, the TLS files, `cache_size` and `tcp_connections`. It does not include comments, the order of the keys, or the content of other files, such as `dns.zone_key`.
+
+### Protocol
+
+1. An instance calls its peer at the start, after each `lights-out` command, and each `peer.interval_seconds` (30). It does not wait for the interval after a command. Two calls have at least 0.5 seconds between them.
+2. The caller sends one line of JSON: its version, how long it runs, the config hash, the list hashes, the pin of the updater, and all switches.
+3. The peer takes each switch that is newer than its own, saves it, and sends its own state in the same form.
+4. The caller does the same with the reply. Now the two have the same switches.
+
+Each message has the full state, so a lost message needs no repair, and an instance does not send a received change again.
+
+- The version of a switch is the time of the command in milliseconds. If this is not larger than the last version of the switch, it is the last version plus one. The larger version wins. With equal versions, `on` wins, because it is stricter. An incorrect clock can thus select the older of two changes that occur during a break, but the two sides always end in one state, and a later command on the synced state always wins.
+- A group that the config does not have is ignored.
+- A version of more than one year after the clock is damage. An instance ignores it from the peer, and changes its own one to the time now. Thus a bad peer or an old clock error does not leave a version that a new peer refuses. A clock that is more than one year late can lose a command until it is correct.
+- Unknown keys are ignored, so that the two can have different versions during an update. A change that is not compatible gets a new protocol name (`namesieve-peer/1`), and the TLS handshake then fails.
+
+### Security
+
+- TLS 1.3 with the post-quantum key exchange, on its own port. Each side must show the one certificate that the other side has in `peer.peer_certificate`, and must have its key. There is no CA. The end time of the certificate has no effect. To end the trust, replace the file and restart.
+- The listener closes a connection from an IP address other than the one in `peer.address`, before the handshake. Thus the two cannot have address translation between them. It answers one connection at a time.
+- A connection has 5 seconds, and a message has at most 256 KiB.
+- DNS does not wait for the peer. When the peer is down, slow or not valid, each instance works alone, with a warning and a metric.
+- A person who controls one instance can change the switches of the other. They cannot change its config, lists or records. They can delay its updates, but not install a program that the release key did not sign.
+- A host on the network that takes the IP address of the peer can block the sync, but cannot read or change it.
+
+Make a certificate on each host, and copy only the `.pem` file to the other one:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -days 3650 -subj /CN=namesieve-1 -keyout own.key -out own.pem
+```
+
+A change of `[peer]` or of its files needs a restart.
+
+## DNSSEC of the local domain
+
+`dns.zone_key` is a PEM file with an ECDSA P-384 key. With it, `namesieve` signs `dns.local_domain`. `namesieve zone-key <file> <domain>` makes the key and prints the trust anchor as `DNSKEY` and `DS`. DNSSEC has no post-quantum algorithm yet.
+
+- A signature is made when a client first asks for the records with the DO flag. It is valid for 25 hours from one hour before that time, and stays in use for one hour. New data gets a new signature. At most 1024 signatures stay in memory. The proof for a name that does not exist does not stay.
+- UDP queries can cause 200 new signatures in a second, for all clients together, and 200 more at once after a quiet second. Above that, the reply is truncated and has no answer, so that a real client uses TCP. `namesieve_udp_limited_total` counts these replies too, and the query log shows them as `local`. A flood of names below a wildcard also pushes out the kept signatures.
+- One query at a time makes new signatures, away from the threads that answer other queries. UDP and TCP queries share this queue, so a flood over TCP delays new signatures, but not other answers.
+- A name or a type that does not exist has a compact proof (RFC 9824): `NOERROR` with one NSEC record. Without DO, the reply stays `NXDOMAIN`.
+- Only records from the config, Pi-hole, a lease or the apex get a signature. Data from an upstream never does.
+- With DO, an `ANY` query gets an HINFO record (RFC 8482), and an `RRSIG` query gets `REFUSED`.
+- The zone is complete: a name in the local domain that has no record does not exist. The lists and lights out do not apply to it.
+- A blocked local name gets no signature, so a validating client sees it as bogus.
+- The apex has SOA, NS and DNSKEY records.
+- `namesieve` does not set AD for its own records. A client validates them with the trust anchor. Without the anchor, the records stay unverified.
+- A change of the key needs a new anchor on each client. There is no key rollover.
+
+## TLS
+
+All TLS connections except list downloads use TLS 1.3 and a hybrid ML-KEM key exchange (X25519MLKEM768, SecP256r1MLKEM768 or SecP384r1MLKEM1024). There is no option to permit other ones. The rule covers DoT clients, DoT upstream servers, the lease API and the peer. A server or client without these gets no connection.
+
+List downloads also use TLS 1.3 and offer the hybrid groups first. They also accept X25519, secp256r1 and secp384r1, because some list hosts have no post-quantum exchange. A list is public data.
+
+A list with an `https` URL does not follow a redirect to `http`. An `http` URL in the config has no TLS.
+
+The API of Pi-hole v6 has no post-quantum exchange, so `leases.url` with `https` does not work with Pi-hole. `http` sends the password as clear text.
+
+Certificate signatures are classical: no public CA signs with a post-quantum key.
+
+## DNS over TLS for clients
+
+`dns.tls_listen` gives the addresses, usually port 853. `dns.tls_certificate` and `dns.tls_key` are PEM files. A path that is not absolute starts at the directory of the config.
+
+- The ALPN protocol is `dot`.
+- The same limits as TCP, with a separate count: `dns.tcp_connections`, 16 per client, and 10 seconds for an idle connection or a handshake.
+- SIGHUP reads the certificate and key again. A new address needs a restart.
+- The clients must trust the certificate. Its name must be the one that the client uses for the server.
+
+## Upstream and DNSSEC
+
+Forward queries to plain or DoT servers. The `unbound` upstream of a Pi-hole host listens on its loopback address only, so `namesieve` cannot use it from another host.
+
+`dns.dnssec = true` turns on DNSSEC validation. It is off by default, the same as in Pi-hole. `namesieve` does the validation itself (`hickory`), so the upstream does not have to.
+
+| Case | Reply |
+|---|---|
+| All records validate | The answer. The AD flag is set if the client sends AD or DO. |
+| A zone that is not signed | The answer, without AD |
+| A signature is wrong or absent in a signed zone | SERVFAIL, if there is no expired answer. It is not cached. |
+| The reply is larger than 16 KiB without name compression | SERVFAIL, the same as for a wrong signature |
+| The client sends CD | The data as the upstream sends it, without AD. The cache is not used, also with DNSSEC off. |
+| The client does not send DO | RRSIG, NSEC and NSEC3 records are removed |
+| A query in a reverse zone of a private address (RFC 6303, RFC 7793) | Not validated. These zones are not signed. |
+| A blocked name or a local record | No validation |
+| A name of a forward, and its PTR queries | Not validated. These zones are not signed. |
+
+`dns.trust_anchor` names a file of DNSKEY records. These keys replace the keys of the root zone.
+
+A private name that only the upstream knows, below a zone that says it does not exist, gets SERVFAIL. Use a local record for it.
+
+The validation makes NS, DS and DNSKEY queries for itself. `namesieve` keeps their replies for their TTL, at most 60 seconds. It does not keep a reply larger than 4096 bytes, also counted without name compression. The replies together use at most 64 MiB, as an estimate for the worst case. It also keeps the last 64 results of the validation, with their records. A reply with more than 16 KiB, counted without name compression, or with more than 1 MiB of memory in the estimate, gets SERVFAIL before the validation: queries that wait for a key hold copies of their replies. A client that sends CD still gets it. For NSEC3, more than 50 iterations give an answer that is not secure, and more than 150 give SERVFAIL.
+
+`dns.negative_trust_anchors` is a list of domains that are not validated, with all names below them (RFC 7646). Use it for a private name that only the upstream knows, below a zone that proves that the name does not exist. Without it, such a name gets SERVFAIL. A CNAME from another domain into a listed domain is still validated. An upstream that validates needs its own anchor for the domain.
+
+Known defect: a correct wildcard answer from a zone that uses NSEC gets SERVFAIL. The fix is in `hickory` ([PR #4055](https://github.com/hickory-dns/hickory-dns/pull/4055), merged 2026-11-06), but not in version 0.26.4. Upgrade when a release has it, then remove the expected-failure marks in `e2e/test_dnssec.py`.
+
+## Metrics and logs
+
+Prometheus metrics on `metrics.listen` (off by default), at `/metrics`:
+
+- Queries by query type and result, and queries by client. The client count keeps the 256 clients that were active last.
+- Blocks by list or rule group.
+- Latency for cached and forwarded queries.
+- Cache hits, misses and entries.
+- Entries, age and last download result for each list.
+- Queries that go to a DHCP server have the results `lan`, `lan_cached` and `lan_failed`, and the latency source `lan`.
+- Age of the lease map, and lease read errors. The number of names from the records of Pi-hole.
+- Config reload result.
+- The peer: if the last call had an answer (`namesieve_peer_up`), the age of the last sync, and a difference of the version, the config, a list or the pin of the updater (`namesieve_peer_differs`).
+- With `[update]`: the age of the last run of the updater without a problem (`namesieve_update_age_seconds`), and if the last update went back (`namesieve_update_rolled_back`).
+- Clients that are not permitted, by protocol, and UDP replies above the limit.
+
+The name of a list in the metrics, the logs and `explain` is `lists.name`. The default is the path, or the URL without the user, the password and the query. If a `@` comes after the first `/`, `?` or `#` of the URL, the name is `list 1`, with the number of the list: the text can be a password that is not percent-encoded. If two lists have the same name, the number of the list follows it. A secret in the path of a URL is shown, so give such a list a `name`. A config error does not show the URL of a list. A URL in the place of a group, an upstream or an address can show.
+
+Domain names are never metric labels. A JSON query log on standard output has the time, client, domain, type, result and reason. Loki can collect it. The lines are written together, at most about 50 ms after the first one, so that the log does not delay the replies. `log.queries = false` disables the log, and removes the queried names from the warnings. If the reader is slow, lines are dropped and counted, so that a query does not wait.
+
+The warnings on standard error have the same protection. `namesieve_log_dropped_total` counts the dropped lines of both. A warning that queries can cause again and again has a limit for each kind: 10 lines at once, then one line in 6 seconds. That line gives the number of the warnings that are not in the log.
+
+The page and the log have no password. Give `metrics.listen` an address that only the monitoring can reach. The log has each name that a client asked for.
+
+The Grafana dashboard is `deploy/grafana/namesieve.json`.
+
+## Service
+
+`deploy/systemd/namesieve.service` runs `serve` as a user without root rights. The only capability is the one for ports below 1024. The rest of the system is read-only for the server, and `MemoryMax` protects the host. 1 GiB is more than three times the peak with 1.9 million domains, with a reload. The unit sets a fixed `MALLOC_MMAP_THRESHOLD_`, so that the memory of an old index goes back to the system. Set it also if you start `serve` in a different way.
+
+- The config is `/etc/namesieve/config.toml`. `downloads.directory` must be `/var/lib/namesieve`, because the server cannot write to `/etc`.
+- The user of the server exists only while it runs, so the config must be readable by all. On a host with other users, do not put a list URL with a password or a token in it. Put the keys and the Pi-hole password in files that only root can read. `LoadCredential=` gives them to the server, at `/run/credentials/namesieve.service/<name>`.
+- A reload does not read a changed credential. Restart the service after such a change.
+- Root can use `namesieve lights-out` and `namesieve explain` on the host.
+
+`bench/lxc.sh unit` tests the unit in an unprivileged LXC: the start, a reload, and the restart after a crash.
+
+## Releases
+
+CI builds, signs and publishes a release after each merge to `main` that changes code (`scripts/ci/release.sh`). The files are on GitHub. There are no public releases yet.
+
+| Item | Value |
+|---|---|
+| Version | `<major>.<minor>` from `Cargo.toml`, then the number of merges on `main`. It goes up with each merge. A documents-only merge skips a number. |
+| Files | The binaries for `x86_64` and `aarch64`, the systemd unit, `SHA256SUMS` and `SHA256SUMS.sig` |
+| Signature | ML-DSA-87 (post-quantum) on `SHA256SUMS`. The version is in each file name, so the signature of an old release does not fit a new version. |
+| Private key | In the secret store of the CI. It is not in this repo. |
+| Public key | `deploy/release.pub.pem`. Take it from this repo, not from a release. |
+| Kept releases | The newest 10, and all of the last 7 days |
+
+- A release is a draft until it has all files. A build that runs again does not change a release.
+- Each binary is built and tested on a computer of its own type. There is no cross compiler and no emulator. The binaries have no settings for one CPU.
+- The unit tests use a debug build. On a computer of the second type, the end-to-end tests use the binary of the release. If one fails, there is no release.
+- A build node runs code of dependencies, and it can have other work. So it gets no key and no token: it gets the source, and returns one file. The publish stage takes only the `aarch64` binary from it, by its exact name. A person who controls the node can change this binary before the signature, but not the `x86_64` binary. The workspace and `/tmp` are empty at the start of each stage.
+- A documents-only merge makes no release, if all code before it has one.
+- Only the publish stage of `main` gets the key. That stage has its own container. It copies its script, the public key, the version and the commit before other stages run, because these run code of dependencies in the shared workspace. It takes only the files of the release from there.
+- The signature shows that the CI built the files. It does not protect against a bad dependency: this can change the binary before the signature. The containers of a build share one pod, so the separation is not complete.
+- The scan of the full history for secrets also runs before the merge.
+- This does not protect against a person who can push a branch: a changed CI definition can ask the CI for the key. Only trusted people can push.
+- The signature protects against changed files on GitHub and against a stolen GitHub token.
+
+## Updates
+
+Each instance pulls its own updates, from GitHub or from a local directory. The CI does not log in to the hosts. A systemd timer runs `namesieve update` each hour, as root (`deploy/systemd/namesieve-update.timer`). Without `[update]`, nothing changes.
+
+| File | Content |
+|---|---|
+| `/usr/local/bin/namesieve` | The program that the server runs |
+| `/usr/local/lib/namesieve/good` | The last program that was healthy. The updater runs from it, so a bad release cannot stop the way back. |
+| `/var/lib/namesieve-update/state.json` | The result for the metrics, and the versions that were not healthy |
+
+An update has these steps. An error in step 1 to 4 changes nothing.
+
+1. Select the version (see below). It must be newer, unless `update.pin` names it.
+2. Make sure that the server is healthy now. Without this, a problem of the network would look like a bad release.
+3. Get the release. Check the signature with the key in the program, then the checksum. The name of the file has the version, so signed files of an old release do not pass.
+4. Run the new program: it must show the correct version and accept the config of this host.
+5. Ask for the state of the peer again. Then replace the program in one step and restart the server.
+6. Make sure that the server is healthy in at most 120 seconds, and then for 30 seconds more.
+7. If it is healthy, the program becomes the last good one. If not, put the last good one back and restart. If the old version is then healthy, do not try the bad version again. The unit ends with an error.
+
+A reply with an error, such as `REFUSED` from a server with too much work, gets two more tries. The server is healthy if it answers three queries on the first address of `dns.listen`: `check_allowed` and `check_local` have an address, and `check_blocked` gives `0.0.0.0`. The query comes from the host itself, so `dns.allow_clients` must permit it, and `lights_out` of its group must be off.
+
+If the two programs are not the same at the start, a power loss stopped an update, or a person installed a program. The updater restarts the server and does step 6 and 7 for this program.
+
+### Source of the releases
+
+| Key | Source |
+|---|---|
+| `update.token_file` | GitHub, with a token that can only read the repository |
+| `update.release_directory` | A local directory with the files of one release: the program, `SHA256SUMS` and `SHA256SUMS.sig` |
+
+- Set one of the two. A directory needs no token and no access to GitHub.
+- The writer of the directory needs no trust: the updater makes the same checks for the signature, the checksum and the version. A bad writer can only stop or delay the updates.
+- Write `SHA256SUMS.sig` last (`scripts/ci/release.sh deliver`). Without this file, there is no release.
+- With `namesieve-update.path`, the updater starts at once when this file arrives. The timer continues to run, for an update that must wait and after a power loss.
+- After the build of a release, CI can deliver the signed files to the directory of the updater (`scripts/ci/release.sh deliver`, `DELIVERY_DIR`). The default is `/var/lib/namesieve-release`.
+- An empty directory is a good run, so the metrics do not show a delivery that stopped. A delivery that cannot finish fails.
+
+### Order of the two instances
+
+| `update.order` | Version | When |
+|---|---|---|
+| `first` | The newest release, or the pinned one | The peer has the same version as this instance or a newer one, and did not start in the last 5 minutes. With a pin, the version of the peer does not matter. |
+| `second` | The version of its peer | The peer has a newer version, or the pinned one, and ran for `update.after_hours` (24) without a restart. |
+
+- The second instance changes only when the first one has a newer version, or the pinned one. In that state, the first one starts nothing. So the two do not update at the same time. The peers tell each other the pin. While the two are different, the updater installs nothing without `--force`.
+- The second instance gets a tested version, also if there are many releases on one day. Each release stays for 7 days for this reason.
+- If the peer does not answer, there is no update.
+- If a version is not healthy on the second instance, the first one also gets no more updates. The metrics show this. After a correction, run `update --force` on the first one.
+- After a crash or a restart of the first instance, the 24 hours start again.
+- An instance that waits for its peer does not reset `namesieve_update_age_seconds`. A normal wait is a little more than one day. So a larger age shows a wait that does not end.
+
+### Work of the operator
+
+- Install a version now: `namesieve update --config /etc/namesieve/config.toml --force`. `--force` does not look at the other host, so first stop the timer and the watch there (`systemctl stop namesieve-update.timer namesieve-update.path`), make sure that no update runs, and start the two again after the update. After this on the second instance, the first one follows in its next run.
+- Stay on a version, or go back to one: set `update.pin` on the two hosts, and reload `namesieve` on each, so that it tells the other one. Remove it in the same way to go on. The first releases with an updater do not tell their pin. After a pin to one of them, `namesieve_peer_differs{what="pin"}` stays 1 on the second host, so use `--force` there. The second instance follows after `update.after_hours`, or at once with `--force`.
+- With `update.release_directory`, a pin needs the files of that version. The directory has only the newest one. So first stop the delivery, and copy the three signed files of the pinned version to each host.
+- Stop the updates: `systemctl disable --now namesieve-update.timer namesieve-update.path`.
+- Alert on `namesieve_update_rolled_back == 1`, and on `namesieve_update_age_seconds` of more than two days.
+- Deploy a config with a new key only after the update to the version that knows it, and before the update to a version that needs it.
+
+### Security
+
+- The token, if there is one, can only read this repository. Only root can read its file. It goes to the GitHub API only, not to the host of a redirect.
+- GitHub has no post-quantum key exchange on its API, so this connection also accepts a classical one. A person who records it can get the token later, but not change the program: that has the ML-DSA-87 signature.
+- The unit of the updater can read the credentials of the server, because the new program tests the config with them.
+- The updater installs only the program. The systemd units and the config come from the deployment.
+- A person who controls GitHub can hide a new release, but cannot install an older one or a changed one.
+
+## Tests
+
+- Unit tests for each list format and each priority rule.
+- Property tests for the parser: no input can cause a panic.
+- Integration tests with a local stub upstream and a stub Pi-hole API.
+- End-to-end tests in Python with Given/When/Then scenarios. Leaf classes extend one base test class. `e2e/build_docs.py` writes the scenarios to `e2e/test_scenarios.md`.
+- `compare` against a Pi-hole, run by hand. It reads `/api/search/<domain>?partial=false` and does not change Pi-hole.
+
+Acceptance: `compare` uses at least 1,000 names in all tiers. It has no difference except those caused by list age. An earlier test of this method had 5,835 decisions, and 20 differed because of list age.
+
+`compare` compares these items:
+
+- The groups of each client that Pi-hole or the config names. It tests the first and the last address of each subnet. A Pi-hole client by host name or interface is always a difference.
+- The names of the groups. A group of the config that Pi-hole does not have is a difference.
+- The decision of each set of groups for each name. It does not compare special domains, CNAME targets or lights out.
+
+CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`).
+
+## Milestones
+
+1. Parser, rule engine, `check` and `explain`.
+2. DNS forwarding, cache, local records, CNAME checks and DNSSEC.
+3. Client identity from Pi-hole leases.
+4. Metrics, query log and a Grafana dashboard.
+5. `compare`, then a trial with one test device. An end-to-end scenario does the trial.
+
+## Left to the builder
+
+- The index data structure, the async task layout, and the crate choices for metrics and logs.
+- Cache size limits and default timeouts. Record each default in the config reference.

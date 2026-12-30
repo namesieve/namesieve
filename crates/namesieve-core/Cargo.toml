@@ -1,0 +1,23 @@
+[package]
+name = "namesieve-core"
+version.workspace = true
+license = "AGPL-3.0-only"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+idna = "1.1"
+ipnet = "2.12"
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+thiserror = "2.0"
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints]
+workspace = true

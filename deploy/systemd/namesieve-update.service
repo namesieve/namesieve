@@ -1,0 +1,44 @@
+# See "Updates" in docs/design.md. The config must have [update].
+# The updater runs from the last good program, so that a bad release cannot stop the way back.
+# Before the first start: install -D /usr/local/bin/namesieve /usr/local/lib/namesieve/good
+[Unit]
+Description=Update of namesieve
+Documentation=https://github.com/namesieve/namesieve
+After=network-online.target namesieve.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/namesieve/good update --config /etc/namesieve/config.toml
+# More than two starts of the server and the downloads.
+TimeoutStartSec=45min
+
+# Root, because it replaces the program and restarts the server.
+# CAP_DAC_OVERRIDE is for the control socket and the credentials, which only the user of the server can open.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+# The new program tests the config, so it reads the credentials of the server. systemd hides the directory
+# from a unit that has no credential, so this unit has one that nothing uses.
+SetCredential=unused:unused
+BindReadOnlyPaths=-/run/credentials/namesieve.service
+StateDirectory=namesieve-update
+StateDirectoryMode=0755
+UMask=0022
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /usr/local/lib/namesieve
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
