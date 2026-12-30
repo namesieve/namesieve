@@ -30,6 +30,18 @@ class TestExplain(E2ETestCase):
             "reason:  block list lists/abp.txt (||example.com^)\n"
         )
 
+    def test_explain_mapped_client(self) -> None:
+        """Treat an IPv4-mapped client address as the IPv4 address.
+
+        Given a block list and the group adults for 192.0.2.10
+        When the user explains a name for the mapped form of it
+        Then the group is adults
+        And the result is BLOCKED
+        """
+        self.given_config()
+        self.explain("ads.example.com", "--client", "::ffff:192.0.2.10")
+        self.then_output_has("groups:  adults\nresult:  BLOCKED\n")
+
     def test_explain_two_lists(self) -> None:
         """Show each list that blocks a name.
 
@@ -241,3 +253,15 @@ class TestExplain(E2ETestCase):
         self.given_config()
         self.explain("_dns.resolver.arpa")
         self.then_output_has("result:  BLOCKED\nreply:   NODATA\n")
+
+    def test_explain_reserved_name(self) -> None:
+        """Show that the server answers a reserved name itself.
+
+        Given a default config
+        When the user explains a name in the onion domain
+        Then the output has a local line with the rule
+        """
+        self.given_config()
+        self.explain("x.onion")
+        self.then_exit_code(0)
+        self.then_output_has("local:   onion (RFC 7686): NXDOMAIN\n")

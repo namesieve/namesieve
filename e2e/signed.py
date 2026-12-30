@@ -1,12 +1,14 @@
 """A small signed zone for the DNSSEC tests."""
 
+import time
+
 import dns.dnssec
 import dns.message
 import dns.name
 import dns.rcode
 import dns.rdatatype
 import dns.rrset
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 APEX = "signed.test."
 SOA = f"ns.{APEX} admin.{APEX} 1 3600 600 86400 30"
@@ -26,6 +28,8 @@ class SignedZone:
         # The TTL of the records, and the seconds that a signature is valid.
         self.ttl = 300
         self.lifetime = 3600
+        self.apex = APEX
+        self.children: list[ChildZone] = []
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.dnskey = dns.dnssec.make_dnskey(
             self.key.public_key(),
@@ -39,10 +43,28 @@ class SignedZone:
 
     def holds(self, name: str) -> bool:
         """Check if a name belongs to the zone."""
-        return dns.name.from_text(name).is_subdomain(dns.name.from_text(APEX))
+        apex = dns.name.from_text(self.apex)
+        return dns.name.from_text(name).is_subdomain(apex)
+
+    def child(self, label: str, **options) -> "ChildZone":
+        """Delegate a name below the zone to a new zone."""
+        self.children.append(ChildZone(self, label, **options))
+        return self.children[-1]
+
+    def fill_child(
+        self, reply: dns.message.Message, name: str, kind: str
+    ) -> bool:
+        """Let the zone below answer. Return False if there is none."""
+        for child in self.children:
+            if child.holds(name):
+                child.fill(reply, name, kind)
+                return True
+        return False
 
     def fill(self, reply: dns.message.Message, name: str, kind: str) -> None:
         """Put the records for a question in the reply."""
+        if self.fill_child(reply, name, kind):
+            return
         owner = f"{name}."
         do = bool(reply.request_do)
         if owner.endswith(f".plain.{APEX}"):
@@ -104,8 +126,8 @@ class SignedZone:
     def _deny(
         self, reply: dns.message.Message, owner: str, types: str, do: bool
     ) -> None:
-        self._add(reply.authority, self._set(APEX, "SOA", SOA), do)
-        nsec = self._set(owner, "NSEC", f"{APEX} {types}")
+        self._add(reply.authority, self._set(self.apex, "SOA", SOA), do)
+        nsec = self._set(owner, "NSEC", f"{self.apex} {types}")
         self._add(reply.authority, nsec, do)
 
     def _set(self, owner: str, kind: str, value: str) -> dns.rrset.RRset:
@@ -117,10 +139,142 @@ class SignedZone:
             signature = dns.dnssec.sign(
                 rrset,
                 self.key,
-                dns.name.from_text(APEX),
+                dns.name.from_text(self.apex),
                 self.dnskey,
                 lifetime=self.lifetime,
             )
             section.append(
                 dns.rrset.from_rdata(rrset.name, rrset.ttl, signature)
             )
+
+
+def make_key(algorithm: str) -> tuple:
+    """Return a private key and its DNSKEY record."""
+    if algorithm == "RSASHA1":
+        key = rsa.generate_private_key(65537, 2048)
+    elif algorithm == "ECDSAP384SHA384":
+        key = ec.generate_private_key(ec.SECP384R1())
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
+    number = dns.dnssec.Algorithm.from_text(algorithm)
+    record = dns.dnssec.make_dnskey(key.public_key(), number, flags=257)
+    return key, record
+
+
+class ChildZone(SignedZone):
+    """A zone below another signed zone. Each name in it has an address.
+
+    `digests` are the types of the right DS records, and `wrong` those of the
+    DS records with a wrong digest. Without both, the delegation is not
+    secure. `keys` is the state of the DNSKEY set: signed, unsigned, expired,
+    or signed by an other key. `false` is the number of wrong signatures
+    before the right one in each set. With `iterations`, the proof that a type
+    does not exist is an NSEC3 record with this number of iterations.
+    """
+
+    def __init__(
+        self,
+        parent: SignedZone,
+        label: str,
+        *,
+        algorithm: str = "ECDSAP256SHA256",
+        digests: tuple[str, ...] = ("SHA256",),
+        wrong: tuple[str, ...] = (),
+        keys: str = "signed",
+        false: int = 0,
+        iterations: int | None = None,
+    ) -> None:
+        """Make the key of the zone."""
+        super().__init__()
+        self.parent, self.keys, self.false = parent, keys, false
+        self.digests, self.wrong = digests, wrong
+        self.iterations = iterations
+        self.apex = f"{label}.{parent.apex}"
+        self.key, self.dnskey = make_key(algorithm)
+        # The parent forgot to sign the DS set, or an attacker changed it.
+        self.ds_signed = True
+
+    def fill(self, reply: dns.message.Message, name: str, kind: str) -> None:
+        """Put the records for a question in the reply."""
+        if self.fill_child(reply, name, kind):
+            return
+        owner, do = f"{name}.", bool(reply.request_do)
+        if owner != self.apex:
+            if kind == "A":
+                self._add(reply.answer, self._set(owner, "A", ADDRESS), do)
+            else:
+                self._deny(reply, owner, "A RRSIG NSEC", do)
+        elif kind == "DS":
+            self._delegate(reply, do)
+        elif kind == "NS":
+            reply.answer.append(self._set(owner, "NS", f"ns.{APEX}"))
+        elif kind == "DNSKEY":
+            self._add_keys(reply, do)
+        else:
+            self._deny(reply, owner, "NS SOA DNSKEY RRSIG NSEC", do)
+
+    def _deny(
+        self, reply: dns.message.Message, owner: str, types: str, do: bool
+    ) -> None:
+        if self.iterations is None:
+            super()._deny(reply, owner, types, do)
+            return
+        self._add(reply.authority, self._set(self.apex, "SOA", SOA), do)
+        label = dns.dnssec.nsec3_hash(owner, None, self.iterations, "SHA1")
+        # The zone has one NSEC3 record, so the next name is the same name.
+        kinds = types.removesuffix(" NSEC")
+        value = f"1 0 {self.iterations} - {label} {kinds}"
+        nsec3 = self._set(f"{label}.{self.apex}", "NSEC3", value)
+        self._add(reply.authority, nsec3, do)
+
+    def _delegate(self, reply: dns.message.Message, do: bool) -> None:
+        name = dns.name.from_text(self.apex)
+        records = [
+            dns.dnssec.make_ds(
+                name, self.dnskey, digest, policy=dns.dnssec.allow_all_policy
+            )
+            for digest in self.digests + self.wrong
+        ]
+        for index in range(len(self.digests), len(records)):
+            size = len(records[index].digest)
+            records[index] = records[index].replace(digest=bytes(size))
+        if records:
+            rrset = dns.rrset.from_rdata(name, self.ttl, *records)
+            self.parent._add(reply.answer, rrset, do and self.ds_signed)
+        else:
+            self.parent._deny(reply, self.apex, "NS RRSIG NSEC", do)
+
+    def _add_keys(self, reply: dns.message.Message, do: bool) -> None:
+        rrset = self._set(self.apex, "DNSKEY", self.dnskey.to_text())
+        if self.keys == "other":
+            other = make_key("ECDSAP256SHA256")[1]
+            wrong = self._set(self.apex, "DNSKEY", other.to_text())
+            self._add(reply.answer, rrset, do)
+            reply.answer[0] = wrong
+        elif self.keys == "expired":
+            lifetime, self.lifetime = self.lifetime, -60
+            self._add(reply.answer, rrset, do)
+            self.lifetime = lifetime
+        else:
+            self._add(reply.answer, rrset, do and self.keys == "signed")
+
+    def _add(self, section: list, rrset: dns.rrset.RRset, do: bool) -> None:
+        section.append(rrset)
+        if not do:
+            return
+        now = int(time.time())
+        signature = dns.dnssec.sign(
+            rrset,
+            self.key,
+            dns.name.from_text(self.apex),
+            self.dnskey,
+            inception=now - 3600,
+            expiration=now + self.lifetime,
+            policy=dns.dnssec.allow_all_policy,
+        )
+        for number in range(self.false):
+            data = bytearray(signature.signature)
+            data[number] ^= 1
+            false = signature.replace(signature=bytes(data))
+            section.append(dns.rrset.from_rdata(rrset.name, rrset.ttl, false))
+        section.append(dns.rrset.from_rdata(rrset.name, rrset.ttl, signature))

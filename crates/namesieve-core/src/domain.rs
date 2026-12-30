@@ -2,7 +2,7 @@
 
 use idna::AsciiDenyList;
 use idna::uts46::{DnsLength, Hyphens, Uts46};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Longest name that Pi-hole accepts, in bytes.
 const MAX_NAME: usize = 255;
@@ -57,6 +57,35 @@ pub(crate) fn is_valid(name: &str, need_dot: bool) -> bool {
     !last.starts_with('-') && (labels > 1 || !need_dot)
 }
 
+/// If the dot at byte `at` is part of a label. The text shows it as `\.`, with an odd number of
+/// backslashes before the dot.
+fn is_escaped_dot(text: &str, at: usize) -> bool {
+    let slashes = text.as_bytes()[..at].iter().rev().take_while(|b| **b == b'\\').count();
+    slashes % 2 == 1
+}
+
+/// If `name` is `zone` or a name below it. A dot inside a label does not separate two labels.
+///
+/// Use this function for each check of a name against a domain. A text check sees the name
+/// `x\.cdn.example` below `cdn.example`, but it is below `example`.
+pub fn is_within(name: &str, zone: &str) -> bool {
+    name.strip_suffix(zone)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.') && !is_escaped_dot(name, rest.len() - 1))
+}
+
+/// The name without its first label, or `None` for a name of one label.
+pub fn parent(name: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(at) = name[from..].find('.') {
+        let at = from + at;
+        if !is_escaped_dot(name, at) {
+            return Some(&name[at + 1..]);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// Reverse zones of addresses that are not on the internet (RFC 6303 and RFC 7793).
 ///
 /// They have no signatures, and an upstream answers them from its own data.
@@ -85,40 +114,72 @@ pub fn is_private_reverse(name: &str) -> bool {
         "f.e.f.ip6.arpa",
         "8.b.d.0.1.0.0.2.ip6.arpa",
     ];
-    let within =
-        |zone: &str| name.strip_suffix(zone).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+    let within = |zone: &str| is_within(name, zone);
     let range = |second: std::ops::RangeInclusive<u8>, first: &str| {
         second.into_iter().any(|n| within(&format!("{n}.{first}.in-addr.arpa")))
     };
     ZONES.iter().any(|zone| within(zone)) || range(16..=31, "172") || range(64..=127, "100")
 }
 
-/// If an address is not on the internet: this host, the home, or a link.
+/// If an IPv4 address is not on the internet, or it cannot be the address of a host.
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let [first, second, third, last] = ip.octets();
+    let shared = first == 100 && (64..=127).contains(&second);
+    // `192.0.0.0/24` is for the IETF. Four addresses of it must work: 9 and 10 are reachable (RFC 7723, RFC 8155), and 170 and 171
+    // are `ipv4only.arpa` (RFC 7050, RFC 8880), which DNS64 and 464XLAT clients need.
+    let ietf = (first, second, third) == (192, 0, 0) && !matches!(last, 9 | 10 | 170 | 171);
+    // Benchmark, multicast, reserved and broadcast (`240.0.0.0/4`).
+    let other = first == 198 && matches!(second, 18 | 19) || first >= 224;
+    first == 0 || ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared || ietf || other
+}
+
+/// The IPv4 addresses that an IPv6 address contains: a mapped, compatible, translated (SIIT),
+/// NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), ISATAP or Teredo (`2001::/32`) address.
+/// The forms can be nested, for example ISATAP in a 6to4 prefix. Each form counts.
+fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let low = Ipv4Addr::from_bits(ip.to_bits() as u32);
+    let segments = ip.segments();
+    let mut found = Vec::new();
+    // The forms can be nested, so check all of them.
+    if matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, ..] | [0, 0, 0, 0, 0xffff, 0, ..]) {
+        found.push(low);
+    }
+    if segments[0] == 0x2002 {
+        found.push(Ipv4Addr::from_bits((ip.to_bits() >> 80) as u32));
+    }
+    // The prefix is free. The interface identifier has the IPv4 address (RFC 5214).
+    if matches!(segments, [_, _, _, _, 0 | 0x200, 0x5efe, ..]) {
+        found.push(low);
+    }
+    // The server and the client (obfuscated with xor) of RFC 4380.
+    if let [0x2001, 0, s1, s2, _, _, c1, c2] = segments {
+        found.push(Ipv4Addr::from_bits(u32::from(s1) << 16 | u32::from(s2)));
+        found.push(Ipv4Addr::from_bits(!(u32::from(c1) << 16 | u32::from(c2))));
+    }
+    found.extend(ip.to_ipv4());
+    found
+}
+
+/// If an address is not on the internet: this host, the home, a link, or a range that no host
+/// can have (multicast, reserved).
 ///
-/// An IPv6 address that contains an IPv4 address counts as the IPv4 address: a mapped, compatible,
-/// NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) address.
+/// An IPv6 address that contains an IPv4 address counts as private if one of the IPv4 addresses
+/// is private. See `embedded_v4` for the forms.
 pub fn is_private_address(ip: IpAddr) -> bool {
-    let inner = match ip {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(ip) => match ip.segments() {
-            [0x64, 0xff9b, 0, 0, 0, 0, ..] => Some(Ipv4Addr::from_bits(ip.to_bits() as u32)),
-            [0x2002, ..] => Some(Ipv4Addr::from_bits((ip.to_bits() >> 80) as u32)),
-            _ => ip.to_ipv4(),
-        },
-    };
-    match (inner, ip) {
-        (Some(ip), _) => {
-            let [first, second, ..] = ip.octets();
-            let shared = first == 100 && (64..=127).contains(&second);
-            first == 0 || ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared
+    match ip {
+        IpAddr::V4(ip) => is_private_v4(ip),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            // The NAT64 of a local network (RFC 8215), the benchmark range `2001:2::/48`
+            // (RFC 5180), multicast, unique local, link-local (`fe80::/10`) and the old
+            // site-local range (`fec0::/10`).
+            let own = matches!(segments, [0x64, 0xff9b, 1, ..] | [0x2001, 2, 0, ..])
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || segments[0] & 0xffc0 == 0xfe80
+                || segments[0] & 0xffc0 == 0xfec0;
+            own || embedded_v4(ip).into_iter().any(is_private_v4)
         }
-        (None, IpAddr::V6(ip)) => match ip.segments() {
-            // The NAT64 of a local network (RFC 8215).
-            [0x64, 0xff9b, 1, ..] => true,
-            // Link-local and the old site-local addresses are one block.
-            [first, ..] => ip.is_unique_local() || first & 0xff80 == 0xfe80,
-        },
-        (None, IpAddr::V4(_)) => false,
     }
 }
 
@@ -179,6 +240,61 @@ mod tests {
     }
 
     #[test]
+    fn more_forms_of_private_addresses() {
+        let private = |ip: &str| is_private_address(ip.parse().unwrap());
+        for ip in [
+            // SIIT, ISATAP (with and without the local flag, any prefix), Teredo (client and server).
+            "::ffff:0:192.168.1.1",
+            "::5efe:192.168.1.1",
+            "::200:5efe:10.0.0.1",
+            "2001:db8:1:2:0:5efe:10.0.0.1",
+            "2001:0:4136:e378:8000:63bf:3f57:fefe",
+            "2001:0:c0a8:101:8000:63bf:34ff:8efa",
+            "192.0.0.1",
+            "192.0.0.255",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "ff00::",
+            "::ffff:198.18.0.1",
+            "2002:808:808::5efe:192.168.1.1",
+            "2001:0:4136:e378:0:5efe:3f57:fefe",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+        ] {
+            assert!(private(ip), "{ip}");
+        }
+        for ip in [
+            "::ffff:0:8.8.8.8",
+            "::5efe:8.8.8.8",
+            "2001:db8:1:2:0:5efe:8.8.8.8",
+            "2001:0:4136:e378:8000:63bf:34ff:8efa",
+            "192.0.0.9",
+            "192.0.0.10",
+            "192.0.0.170",
+            "192.0.0.171",
+            "64:ff9b::192.0.0.170",
+            "64:ff9b::192.0.0.171",
+            "2001:3::1",
+            "2001:2:1::1",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.255",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "2001:1::1",
+            "fe00::1",
+        ] {
+            assert!(!private(ip), "{ip}");
+        }
+    }
+
+    #[test]
     fn private_addresses() {
         let private = |ip: &str| is_private_address(ip.parse().unwrap());
         for ip in
@@ -211,7 +327,6 @@ mod tests {
             "64:ff9b::192.0.2.1",
             "2002:c000:201::1",
             "2001:db8::1",
-            "ff02::1",
         ] {
             assert!(!private(ip), "{ip}");
         }
@@ -268,6 +383,26 @@ mod tests {
     fn permits_the_same_hyphens_as_pihole() {
         assert!(is_valid("-a.b-.example", true));
         assert!(!is_valid("a.-example", true));
+    }
+
+    #[test]
+    fn a_dot_inside_a_label_is_not_a_label_border() {
+        assert!(is_within("a.cdn.example", "cdn.example") && is_within("cdn.example", "cdn.example"));
+        assert!(!is_within("x\\.cdn.example", "cdn.example"));
+        assert!(is_within("x\\.cdn.example", "example"));
+        // Two backslashes are one backslash, and the dot is a border.
+        assert!(is_within("x\\\\.cdn.example", "cdn.example"));
+        assert!(!is_within("xcdn.example", "cdn.example"));
+        assert_eq!(parent("x\\.cdn.example"), Some("example"));
+        assert_eq!(parent("a.cdn.example"), Some("cdn.example"));
+        assert_eq!(parent("example"), None);
+        assert_eq!(parent("x\\.example"), None);
+    }
+
+    #[test]
+    fn an_escaped_dot_does_not_make_a_private_reverse_name() {
+        assert!(!is_private_reverse("v2\\.10.in-addr.arpa"));
+        assert!(is_private_reverse("v2.10.in-addr.arpa"));
     }
 
     #[test]

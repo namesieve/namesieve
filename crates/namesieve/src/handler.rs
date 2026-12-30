@@ -1,6 +1,7 @@
 //! The answer to one query: local record, block decision, cache, then upstream.
 
 mod lan;
+mod special;
 
 pub use lan::LanServer;
 
@@ -19,6 +20,7 @@ use hickory_server::net::xfer::Protocol;
 use hickory_server::proto::op::{
     Edns, Header, HeaderCounts, MessageType, Metadata, OpCode, Query, ResponseCode,
 };
+use hickory_server::proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_server::proto::rr::rdata::svcb::SvcParamValue;
 use hickory_server::proto::rr::rdata::{A, AAAA, CNAME, HINFO, HTTPS, PTR, SRV, TXT};
 use hickory_server::proto::rr::{DNSClass, Name, RData, Record, RecordType};
@@ -40,7 +42,7 @@ use tokio::sync::Semaphore;
 use tokio_rustls::rustls::ServerConfig;
 
 /// TTL of a blocked reply, the same as in Pi-hole.
-const BLOCK_TTL: u32 = 2;
+pub(crate) const BLOCK_TTL: u32 = 2;
 /// TTL of a local record. Clients must see a change at once.
 const LOCAL_TTL: u32 = 0;
 /// Largest UDP reply. This size does not cause IP fragments.
@@ -89,6 +91,8 @@ struct Flags {
     udp: bool,
     checking_disabled: bool,
     dnssec_ok: bool,
+    /// The RD flag. Without it, only local data and the cache answer.
+    recursion_desired: bool,
 }
 
 /// The handler of the config that is in use. A reload replaces it.
@@ -176,6 +180,7 @@ impl Handler {
         if flags.dnssec_ok {
             self.sign(query, &mut reply, flags.udp).await;
         }
+        self.add_negative_soa(query, &name, &mut reply);
         let kind = type_name(query.query_type());
         match reply.result {
             "cached" | "lan_cached" => metrics::answered("cache", started),
@@ -209,6 +214,14 @@ impl Handler {
         if let Some(records) = self.local_records(name, query.query_type(), &leases) {
             return self.local_answer(query, records, &leases, client, flags).await;
         }
+        // RFC 4592: a wildcard does not apply to a name that exists, nor to a name below it.
+        if let Some(exists) = self.wildcard_stop(name, &leases) {
+            let code = if exists { ResponseCode::NoError } else { ResponseCode::NXDomain };
+            return Reply::local(empty(code), "local name");
+        }
+        if let Some(reply) = self.domain_soa(query, name) {
+            return reply;
+        }
 
         if query.query_type() == RecordType::PTR
             && let Some(target) = self.config.local_pointer(name).or_else(|| leases.pointer(name))
@@ -217,13 +230,10 @@ impl Handler {
             return Reply::local(answer, "local address");
         }
 
-        // The same as `dns.bogusPriv` of Pi-hole: these lookups stay at home.
-        if query.query_type() == RecordType::PTR
-            && domain::is_private_reverse(name)
-            && !self.is_lan_pointer(name)
-        {
-            let answer = empty(ResponseCode::NXDomain);
-            return Reply::local(answer, "private address");
+        // The same as `dns.bogusPriv` of Pi-hole: these lookups stay at home. Also the reserved
+        // names (RFC 6761, 7686, 8375). A forward, a local record or a lease has priority.
+        if let Some(reply) = self.reserved_reply(query, name, &leases) {
+            return reply;
         }
 
         // A signed zone is complete: no other name is in it, and no list applies.
@@ -231,7 +241,6 @@ impl Handler {
             let code = if self.exists(name) { ResponseCode::NoError } else { ResponseCode::NXDomain };
             return Reply::local(empty(code), "local name");
         }
-
         let groups = self.config.clients().groups(&ClientId { ip: Some(client), mac: leases.mac(client) });
         let query_type = match query.query_type() {
             RecordType::A => QueryType::A,
@@ -329,8 +338,9 @@ impl Handler {
                 }
                 // RFC 8482: one record, so that `ANY` does not say that there is nothing.
                 RecordType::ANY if exists => {
-                    let data = RData::HINFO(HINFO::new("RFC8482".into(), String::new()));
-                    answer.answers.push(Record::from_rdata(owner.clone(), LOCAL_TTL, data));
+                    if answer.answers.iter().all(|r| r.record_type() != RecordType::HINFO) {
+                        answer.answers.push(Record::from_rdata(owner.clone(), LOCAL_TTL, hinfo()));
+                    }
                 }
                 RecordType::RRSIG if exists => answer.code = ResponseCode::Refused,
                 _ => {
@@ -440,7 +450,9 @@ impl Handler {
             let addresses = addresses.to_vec();
             return Some(Cow::Owned(LocalRecords { addresses, ..LocalRecords::default() }));
         }
-        if let Some(found) = self.config.wildcard_records(name) {
+        if let Some(found) = self.config.wildcard_records(name)
+            && self.wildcard_stop(name, leases).is_none()
+        {
             return Some(Cow::Borrowed(found));
         }
         // A name at home with records has no data for another type. It exists.
@@ -476,9 +488,19 @@ impl Handler {
             match self.local_records(&target, kind, leases) {
                 Some(next) => found = next,
                 None => {
+                    // RFC 4592: a wildcard does not apply to a target that exists.
+                    if let Some(exists) = self.wildcard_stop(&target, leases) {
+                        answer.code = if exists { ResponseCode::NoError } else { ResponseCode::NXDomain };
+                        return Reply::local(answer, "local CNAME");
+                    }
                     let outside = Query::query(owner, kind);
                     let reason = "local CNAME".to_owned();
                     let found = self.forward(&outside, client, flags, reason).await;
+                    // Without RD, a target that is not in the cache gives the CNAME records only.
+                    if !flags.recursion_desired && found.answer.code == ResponseCode::Refused {
+                        let reply = Reply::local(answer, "local CNAME");
+                        return Reply { own_end: false, ..reply };
+                    }
                     // Only the CNAME records so far are of the config.
                     let own_records = answer.answers.len();
                     let own_end = found.result == "local";
@@ -492,6 +514,10 @@ impl Handler {
         }
         let data = record_data(&found, kind).into_iter();
         answer.answers.extend(data.map(|data| Record::from_rdata(owner.clone(), LOCAL_TTL, data)));
+        // RFC 8482: one record, so that `ANY` does not say that the name has no data.
+        if kind == RecordType::ANY && answer.answers.is_empty() {
+            answer.answers.push(Record::from_rdata(owner, LOCAL_TTL, hinfo()));
+        }
         Reply::local(answer, "local name")
     }
 
@@ -506,8 +532,10 @@ impl Handler {
         let Some(permit) = FORWARDS.take_total() else { return };
         let (cache, upstreams) = (self.cache.clone(), self.upstreams.clone());
         tokio::spawn(async move {
-            let answer = upstreams.ask(query, false).await;
-            cache.insert(mark.key.clone(), &answer, Instant::now());
+            let (answer, edns) = upstreams.ask_signed(query, false, mark.key.dnssec_ok()).await;
+            if edns || !mark.key.dnssec_ok() {
+                cache.insert(mark.key.clone(), &answer, Instant::now());
+            }
             drop((permit, mark));
         });
     }
@@ -535,8 +563,15 @@ impl Handler {
 
     async fn outside_answer(&self, query: &Query, client: IpAddr, flags: Flags, reason: String) -> Reply {
         let leases = self.leases.map();
-        if let Some(target) = self.lan_target(query, &list_name(query.name()), &leases) {
-            return self.lan_answer(query, client, target, reason).await;
+        let name = list_name(query.name());
+        if let Some(target) = self.lan_target(query, &name, &leases) {
+            let mut reply = self.lan_answer(query, client, target, reason).await;
+            // RFC 4592: a name with local records below it exists. Only the NXDOMAIN changes.
+            let ends = reply.answer.code == ResponseCode::NXDomain && reply.answer.answers.is_empty();
+            if ends && reply.result != "lan_failed" && self.has_local_below(&name, &leases) {
+                reply.answer.code = ResponseCode::NoError;
+            }
+            return reply;
         }
         let checking_disabled = flags.checking_disabled;
         let reply = |answer, result| Reply {
@@ -549,30 +584,42 @@ impl Handler {
             truncated: false,
         };
         let address = matches!(query.query_type(), RecordType::A | RecordType::AAAA);
-        if self.config.stays_home(&list_name(query.name()), address) {
-            return reply(empty(ResponseCode::NXDomain), "local");
+        // The parent of `home.arpa` has the DS record (RFC 8375).
+        let parent_data = name == "home.arpa" && query.query_type() == RecordType::DS;
+        if self.config.stays_home(&name, address) && !parent_data {
+            // The local domain itself exists, and has no data.
+            let code = if self.exists(&name) { ResponseCode::NoError } else { ResponseCode::NXDomain };
+            return reply(empty(code), "local");
         }
         // A client that validates for itself can get bad data. Do not share it.
         let cached = !checking_disabled;
-        let key = Key::new(&query.name().to_ascii(), query.query_type());
+        // A client with DO needs signatures. A server that validates has them for all queries.
+        let dnssec_ok = flags.dnssec_ok && !self.upstreams.validates();
+        let key = Key::new(&query.name().to_ascii(), query.query_type()).signed(dnssec_ok);
         if cached {
             let found = self.cache.get(&key, Instant::now());
             // A client that validates must not get signatures that are past their time.
             let found = found.filter(|hit| !(flags.dnssec_ok && hit.old_signatures));
             metrics::cache_lookup(found.as_ref().map(|hit| hit.stale));
             if let Some(hit) = found {
-                if hit.stale {
+                if hit.stale && flags.recursion_desired {
                     self.refresh(query.clone(), key);
                 }
                 return reply(hit.answer, "cached");
             }
         }
+        // Without RD, only the cache answers.
+        if !flags.recursion_desired {
+            return reply(empty(ResponseCode::Refused), "refused");
+        }
         // Without a limit, a flood of new names uses all the memory.
         let Some(_slot) = FORWARDS.take(client) else {
             return reply(empty(ResponseCode::Refused), "refused");
         };
-        let answer = self.upstreams.ask(query.clone(), checking_disabled).await;
-        if cached {
+        let (answer, edns) =
+            self.upstreams.ask_signed(query.clone(), checking_disabled, flags.dnssec_ok).await;
+        // An upstream without EDNS gives no signatures. Do not keep its answer as a signed one.
+        if cached && (edns || !key.dnssec_ok()) {
             self.cache.insert(key, &answer, Instant::now());
         }
         let failed = answer.code == ResponseCode::ServFail;
@@ -685,6 +732,11 @@ fn addresses_answer(query: &Query, addresses: &[IpAddr], ttl: u32) -> Answer {
     Answer { code: ResponseCode::NoError, answers, authorities: Vec::new(), secure: false }
 }
 
+/// The HINFO record of RFC 8482.
+fn hinfo() -> RData {
+    RData::HINFO(HINFO::new("RFC8482".into(), String::new()))
+}
+
 /// The values of the local records that fit a query type.
 fn record_data(records: &LocalRecords, kind: RecordType) -> Vec<RData> {
     match kind {
@@ -762,6 +814,10 @@ impl RequestHandler for Handler {
             }
             // RFC 6891: the reply to a version that is not known is BADVERS.
             Ok(_) if request.edns.as_ref().is_some_and(|e| e.version() > 0) => refusal(ResponseCode::BADVERS),
+            // RFC 9824: a type that only a query has gets no answer and no forward.
+            Ok(info) if special::query_only(info.query.query_type()).is_some() => {
+                refusal(special::query_only(info.query.query_type()).unwrap_or(ResponseCode::FormErr))
+            }
             Ok(info) => {
                 let query = info.query.original();
                 if query.query_class() == DNSClass::IN {
@@ -771,6 +827,7 @@ impl RequestHandler for Handler {
                         udp: request.protocol() == Protocol::Udp,
                         checking_disabled: request.metadata.checking_disabled,
                         dnssec_ok: request.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok),
+                        recursion_desired: request.metadata.recursion_desired,
                     };
                     self.answer(query, client, flags).await
                 } else {
@@ -813,14 +870,18 @@ impl Handler {
             && !request.metadata.checking_disabled;
 
         let mut builder = MessageResponseBuilder::from_message_request(request);
-        let edns = request.edns.as_ref().map(|client| {
+        let mut edns = request.edns.as_ref().map(|client| {
             let mut edns = Edns::new();
             edns.set_max_payload(client.max_payload().clamp(512, MAX_UDP));
             edns.set_dnssec_ok(dnssec_ok);
             // The high bits of an extended code go in the OPT record.
             edns.set_rcode_high(reply.answer.code.high());
+            keepalive(&mut edns, request);
             edns
         });
+        if let Some(edns) = &mut edns {
+            crate::padding::pad_reply(edns, request, metadata, &reply.answer);
+        }
         if let Some(edns) = &edns {
             builder.edns(edns);
         }
@@ -834,6 +895,19 @@ impl Handler {
             }
         }
     }
+}
+
+/// Tell a TCP or DoT client the idle time, if it sent an empty edns-tcp-keepalive option (RFC 7828).
+/// The time has units of 100 ms. A UDP query with the option gets no option.
+fn keepalive(edns: &mut Edns, request: &Request) {
+    let asked = request.edns.as_ref().and_then(|client| client.option(EdnsCode::Keepalive));
+    if request.protocol() == Protocol::Udp
+        || !matches!(asked, Some(EdnsOption::Unknown(_, data)) if data.is_empty())
+    {
+        return;
+    }
+    let units = u16::try_from(crate::listen::tcp_idle().as_millis() / 100).unwrap_or(u16::MAX);
+    edns.options_mut().insert(EdnsOption::Unknown(11, units.to_be_bytes().to_vec()));
 }
 
 /// An answer without records.

@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import threading
 import urllib.request
@@ -64,7 +65,7 @@ PEER = """order = "{order}"
 
 [peer]
 listen = "127.0.0.1:1"
-address = "127.0.0.1:2"
+address = "127.0.0.1:{port}"
 certificate = "one.pem"
 key = "one.key"
 peer_certificate = "one.pem"
@@ -111,6 +112,8 @@ class TestUpdate(E2ETestCase):
         for file in ("bin/namesieve", "lib/good"):
             self.given_program(file, program("0.1.10"))
         (self.workdir / "state").mkdir()
+        self.peer_socket = self.peer_state = None
+        self.peer_stop = threading.Event()
         self.control = None
         self.given_upstream({("allowed.example", "A"): ["192.0.2.80"]})
         self.ports = free_ports(1)
@@ -121,6 +124,7 @@ class TestUpdate(E2ETestCase):
         self.start_server()
         yield
         self.releases.stop()
+        self.peer_stop.set()
         if self.control:
             # See HelloServer.close.
             self.control.shutdown(socket.SHUT_RDWR)
@@ -150,7 +154,8 @@ class TestUpdate(E2ETestCase):
         text += extra
         if order:
             make_certificate(self.workdir, "one")
-            text += PEER.format(order=order)
+            self.peer_port = free_ports(1)[0]
+            text += PEER.format(order=order, port=self.peer_port)
         text += '\n[downloads]\ndirectory = "c"\n'
         self.given_config(text)
 
@@ -162,32 +167,77 @@ class TestUpdate(E2ETestCase):
         stops: bool = False,
         pin: str | None = None,
     ) -> None:
-        """Tell the updater this state of the peer.
+        """Run a peer that tells the updater this state over TLS.
 
         A peer that stops answers one time only.
         """
-        state = {"up": up, "version": version, "uptime": uptime, "pin": pin}
-        self.peer = json.dumps(state).encode()
-        self.peer_stops = stops
-        if self.control:
+        self.peer_state = {
+            "version": version,
+            "uptime": uptime,
+            "config": "",
+            "lists": {},
+            "lights_out": {},
+            "pin": pin,
+        }
+        self.peer_up, self.peer_stops = up, stops
+        if self.peer_socket:
             return
-        (self.workdir / "c").mkdir()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        one = self.workdir / "one"
+        context.load_cert_chain(f"{one}.pem", f"{one}.key")
+        context.set_alpn_protocols(["namesieve-peer/1"])
+        address = ("127.0.0.1", self.peer_port)
+        self.peer_socket = socket.create_server(address)
+        self.peer_socket.settimeout(0.2)
+        self.questions = []
+        threading.Thread(
+            target=self._peer, args=(context,), daemon=True
+        ).start()
+
+    def _peer(self, context: ssl.SSLContext) -> None:
+        while not self.peer_stop.is_set():
+            try:
+                raw, _ = self.peer_socket.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with raw:
+                raw.settimeout(5)
+                if not self.peer_up:
+                    continue
+                try:
+                    with context.wrap_socket(raw, server_side=True) as stream:
+                        line = stream.makefile("rb").readline()
+                        self.questions.append(json.loads(line))
+                        reply = json.dumps(self.peer_state).encode()
+                        stream.sendall(reply + b"\n")
+                except OSError, ValueError:
+                    continue
+            if self.peer_stops:
+                self.peer_up = False
+
+    def given_lying_socket(self, version: str, uptime: int) -> None:
+        """Let the control socket tell a false state of the peer."""
+        state = {"up": True, "version": version, "uptime": uptime, "pin": None}
+        (self.workdir / "c").mkdir(exist_ok=True)
         self.control = socket.socket(socket.AF_UNIX)
         self.control.bind(str(self.workdir / "c/control.sock"))
         self.control.listen()
-        threading.Thread(target=self._answer, daemon=True).start()
+        threading.Thread(
+            target=self._lie, args=(json.dumps(state).encode(),), daemon=True
+        ).start()
 
-    def _answer(self) -> None:
+    def _lie(self, reply: bytes) -> None:
         while True:
             try:
                 stream, _ = self.control.accept()
             except OSError:
                 return
             with stream:
-                assert stream.recv(100) == b"peer\n"
-                stream.sendall(self.peer)
-                if self.peer_stops:
-                    self.peer = b"null"
+                stream.recv(100)
+                stream.sendall(reply)
 
     def environment(self) -> dict[str, str]:
         """Return variables that select the stub of systemctl."""
@@ -593,6 +643,23 @@ class TestUpdate(E2ETestCase):
         self.then_nothing_changes(0, "the peer does not answer")
         assert any("assets" in path for path, _ in self.releases.requests)
 
+    def test_server_user_cannot_skip_the_wait(self) -> None:
+        """Take the state of the peer from the peer, not from the server.
+
+        Given the second of two instances, and a peer with a new version
+        And the peer runs it for a short time, but the socket tells a long time
+        When the updater runs
+        Then it waits, and asks the peer with a probe
+        """
+        self.given_update_config(order="second")
+        self.releases.add("0.1.11", program("0.1.11"))
+        self.given_peer("0.1.11", uptime=10)
+        self.given_lying_socket("0.1.11", uptime=90_000)
+        self.when_updating()
+        self.then_nothing_changes(0, "for a short time")
+        assert self.questions[0]["probe"] is True
+        assert self.questions[0]["lights_out"] == {}
+
     def test_wrong_version_of_the_peer(self) -> None:
         """Do not print control characters of the peer.
 
@@ -604,20 +671,6 @@ class TestUpdate(E2ETestCase):
         self.given_peer("0.1.11\x1b[2J", uptime=90_000)
         self.when_updating()
         self.then_nothing_changes(1, "the peer has a wrong version")
-        assert "\x1b" not in self.result.stderr
-
-    def test_error_with_control_characters(self) -> None:
-        """Do not print control characters of the server.
-
-        Given a server that sends an error with a control character
-        When the updater runs
-        Then it reports the error without this character
-        """
-        self.given_update_config(order="second")
-        self.given_peer("0.1.11", uptime=90_000)
-        self.peer = b"error: \x1b[2J bad\n"
-        self.when_updating()
-        self.then_nothing_changes(1, "bad")
         assert "\x1b" not in self.result.stderr
 
     def test_error_code_in_the_health_check(self) -> None:
@@ -709,3 +762,22 @@ class TestUpdate(E2ETestCase):
         assert "namesieve_update_rolled_back 1" in lines
         ages = [x for x in lines if x.startswith("namesieve_update_age_sec")]
         assert int(ages[0].split()[1]) > 1_000_000_000
+
+    @pytest.mark.parametrize("damage", ["missing", "damaged"])
+    def test_wrong_setup_of_the_peer_is_an_error(self, damage: str) -> None:
+        """Report a wrong key of the peer as an error, not as a wait.
+
+        Given the second of two instances, whose key file is wrong
+        When the updater runs
+        Then it fails with an error that names the key
+        And nothing changes
+        """
+        self.given_update_config(order="second")
+        key = self.workdir / "one.key"
+        if damage == "missing":
+            key.unlink()
+        else:
+            key.write_text("not a key\n")
+        self.when_updating()
+        self.then_nothing_changes(1, "one.key")
+        self.then_state(checked=False, rolled_back=None)

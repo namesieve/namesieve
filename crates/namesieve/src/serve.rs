@@ -130,9 +130,10 @@ fn handler(config: Arc<Config>, path: &Path, switches: Arc<Switches>) -> Result<
 }
 
 /// The DHCP server of a forward. No DNSSEC: the zones of the LAN are not signed.
+/// No random case: a small server can change the case and have no TCP.
 fn lan_server(address: std::net::SocketAddr, log_names: bool) -> Result<LanServer, String> {
     Upstreams::new(&[Upstream { address, tls: false }], None, &[], log_names)
-        .map(|server| LanServer::new(server, address))
+        .map(|server| LanServer::new(server.without_random_case(), address))
 }
 
 /// Read the config again. After an error, the old config stays.
@@ -148,11 +149,12 @@ async fn reload(path: PathBuf, first: Arc<Config>, current: Arc<Current>, switch
             if config.listen() != first.listen()
                 || tls_listen(&config) != tls_listen(&first)
                 || config.tcp_connections() != first.tcp_connections()
+                || config.tcp_idle() != first.tcp_idle()
                 || config.metrics_listen() != first.metrics_listen()
                 || config.peer() != first.peer()
             {
                 log::write(
-                    "warning: a change of a listen address, dns.tcp_connections or [peer] needs a restart"
+                    "warning: a change of a listen address, dns.tcp_connections, dns.tcp_idle_seconds or [peer] needs a restart"
                         .into(),
                 );
             }

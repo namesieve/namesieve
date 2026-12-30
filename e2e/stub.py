@@ -44,6 +44,9 @@ class StubUpstream:
     A name that starts with "silent" gets no reply.
     The next `lose` queries get no reply.
     A name that starts with "formerr" gets FORMERR.
+    With `legacy`, a query with an OPT record gets FORMERR.
+    With `fold`, the reply has the name in lower case.
+    A name that starts with "optformerr" gets FORMERR if the query has OPT.
     """
 
     def __init__(
@@ -64,7 +67,17 @@ class StubUpstream:
         self.ttl = 300
         self.silent = False
         self.lose = 0
+        # Reply FORMERR to a query with an OPT record, as an old server does.
+        self.legacy = False
+        # Answer with a lower case name, as a server that does not keep case.
+        self.fold = False
+        # For each query: its name and if it had an OPT record.
+        self.opt_seen = []
+        # The names of the queries as they came, with their case.
+        self.raw_names = []
         self.queries = collections.Counter()
+        # The questions that came without the CD flag.
+        self.checked = set()
         self.socket, self.tcp = bind_sockets(tcp=tcp)
         self.socket.settimeout(0.1)
         self.port = self.socket.getsockname()[1]
@@ -103,9 +116,21 @@ class StubUpstream:
     def _reply(self, data: bytes, tcp: bool = False) -> bytes | None:
         query = dns.message.from_wire(data)
         question = query.question[0]
+        self.raw_names.append(question.name.to_text(omit_final_dot=True))
+        if self.fold:
+            question.name = question.name.canonicalize()
         name = question.name.to_text(omit_final_dot=True).lower()
         kind = dns.rdatatype.to_text(question.rdtype)
         self.queries[(name, kind)] += 1
+        self.opt_seen.append((name, query.edns >= 0))
+        if not query.flags & dns.flags.CD:
+            self.checked.add((name, kind))
+        # A name with this start gets FORMERR if the query has an OPT record.
+        refuse = name.startswith("optformerr") and query.edns >= 0
+        if (self.legacy or refuse) and query.edns >= 0:
+            reply = dns.message.make_response(query)
+            reply.set_rcode(dns.rcode.FORMERR)
+            return reply.to_wire()
         if self.lose:
             self.lose -= 1
             return None

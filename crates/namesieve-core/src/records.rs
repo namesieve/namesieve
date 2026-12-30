@@ -1,6 +1,7 @@
 //! The local DNS records of a config.
 
 use crate::domain;
+use hickory_proto::rr::rdata::svcb::{Mandatory, SvcParamKey, SvcParamValue};
 use hickory_proto::rr::{RData, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
 use serde::Deserialize;
@@ -98,7 +99,7 @@ impl RecordTable {
     /// The nearest wildcard above `name`.
     pub(crate) fn wildcard(&self, name: &str) -> Option<&LocalRecords> {
         let mut rest = name;
-        while let Some((_, parent)) = rest.split_once('.') {
+        while let Some(parent) = crate::domain::parent(rest) {
             if let Some(found) = self.wildcard.get(parent) {
                 return Some(found);
             }
@@ -107,9 +108,32 @@ impl RecordTable {
         None
     }
 
+    /// RFC 4592: a name that exists, between the nearest wildcard and `name`, stops the wildcard.
+    ///
+    /// `other` tells if a name exists for another reason. The result is `Some(true)` if `name`
+    /// itself exists, `Some(false)` if a name above it exists, and `None` if the wildcard applies.
+    pub(crate) fn wildcard_stop(&self, name: &str, other: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let mut rest = name;
+        let top = loop {
+            let parent = domain::parent(rest)?;
+            if self.wildcard.contains_key(parent) {
+                break parent;
+            }
+            rest = parent;
+        };
+        let mut rest = name;
+        while rest != top {
+            if self.exact.contains_key(rest) || self.has_below(rest) || other(rest) {
+                return Some(rest == name);
+            }
+            rest = domain::parent(rest)?;
+        }
+        None
+    }
+
     /// If a record is below `name`. A wildcard is below the name that it has.
     pub(crate) fn has_below(&self, name: &str) -> bool {
-        let below = |owner: &str| owner.strip_suffix(name).is_some_and(|rest| rest.ends_with('.'));
+        let below = |owner: &str| owner != name && crate::domain::is_within(owner, name);
         self.exact.keys().any(|owner| below(owner))
             || self.wildcard.keys().any(|owner| owner == name || below(owner))
     }
@@ -315,9 +339,32 @@ fn zone_value(kind: RecordType, text: &str) -> Result<RData, String> {
         }
         // The wire form has one order. The text form has any order.
         service.svc_params.sort_by_key(|(name, _)| u16::from(*name));
+        check_mandatory(&mut service.svc_params).map_err(|e| format!("`{key}`: {e}"))?;
     }
     data.to_bytes().map_err(|e| invalid(&e))?;
     Ok(data)
+}
+
+/// Check the `mandatory` list of a service record (RFC 9460, section 8), and put its keys in
+/// the order of the wire form.
+fn check_mandatory(params: &mut [(SvcParamKey, SvcParamValue)]) -> Result<(), String> {
+    let present: Vec<SvcParamKey> = params.iter().map(|(key, _)| *key).collect();
+    for (_, value) in params.iter_mut() {
+        let SvcParamValue::Mandatory(Mandatory(keys)) = value else { continue };
+        // Compare the numbers: two forms of a name (`key1` and `alpn`) can be one key.
+        keys.sort_by_key(|key| u16::from(*key));
+        if keys.windows(2).any(|pair| u16::from(pair[0]) == u16::from(pair[1])) {
+            return Err("a key is two times in `mandatory`".into());
+        }
+        if keys.iter().any(|key| u16::from(*key) == 0) {
+            return Err("`mandatory` is in its own list".into());
+        }
+        if let Some(key) = keys.iter().find(|key| !present.iter().any(|p| u16::from(*p) == u16::from(**key)))
+        {
+            return Err(format!("the record has no `{key}`, but `mandatory` has it"));
+        }
+    }
+    Ok(())
 }
 
 /// Split a value at spaces. A text in quotes is part of one word.
@@ -353,6 +400,13 @@ fn put(records: &mut LocalRecords, value: &Value, owner: &str, errors: &mut Vec<
     };
     if conflict {
         errors.push(format!("record {owner:?}: a CNAME record must be the only record of its name"));
+        return;
+    }
+    // RFC 7505: a null MX record must be the only MX record of its name.
+    if let Value::Data(RData::MX(new)) = value
+        && records.data.iter().any(|old| matches!(old, RData::MX(old) if old != new && (old.exchange.is_root() || new.exchange.is_root())))
+    {
+        errors.push(format!("record {owner:?}: a null MX record must be the only MX record of its name"));
         return;
     }
     match value {

@@ -2,14 +2,20 @@
 
 use hickory_server::proto::dnssec::rdata::DNSSECRData;
 use hickory_server::proto::op::ResponseCode;
-use hickory_server::proto::rr::{RData, Record, RecordType};
+use hickory_server::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_server::proto::serialize::binary::BinEncodable;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Longest time that an answer stays, in seconds.
 const MAX_TTL: u32 = 86_400;
+/// Largest TTL that has a meaning. A larger value counts as zero.
+const MAX_WIRE_TTL: u32 = 0x7FFF_FFFF;
+/// TTL of an expired record in a reply, as RFC 8767 recommends.
+const STALE_TTL: u32 = 30;
+/// Most names in the CNAME chain of an answer. Real chains have fewer than 10.
+const MAX_CHAIN: usize = 32;
 /// Largest answer that stays: the bytes of its records without name compression. An attacker can make large answers.
 pub const MAX_ANSWER: usize = 4096;
 /// Most memory for each answer of the cache size, on average.
@@ -25,12 +31,24 @@ const BITMAP_TYPE: usize = 16;
 pub struct Key {
     name: String,
     record_type: RecordType,
+    /// The upstream got the DO flag, so the answer has signatures.
+    dnssec_ok: bool,
 }
 
 impl Key {
     /// Names differ only in case are the same name.
     pub fn new(name: &str, record_type: RecordType) -> Key {
-        Key { name: name.to_ascii_lowercase(), record_type }
+        Key { name: name.to_ascii_lowercase(), record_type, dnssec_ok: false }
+    }
+
+    /// The key of an answer that an upstream gave to a query with the DO flag.
+    pub fn signed(self, dnssec_ok: bool) -> Key {
+        Key { dnssec_ok, ..self }
+    }
+
+    /// If the upstream got the DO flag.
+    pub fn dnssec_ok(&self) -> bool {
+        self.dnssec_ok
     }
 }
 
@@ -68,8 +86,150 @@ impl Answer {
         ttl.filter(|&t| t > 0).map(|t| t.min(MAX_TTL))
     }
 
+    /// Remove the records that do not belong to the query. The answer keeps the records of `name`
+    /// and of its CNAME and DNAME chain, with their signatures. The authorities keep only what
+    /// proves a negative answer. The names get the case of the query. A chain that is too long is a failure.
+    pub fn keep_related(&mut self, name: &Name) {
+        if !matches!(self.code, ResponseCode::NoError | ResponseCode::NXDomain) {
+            return;
+        }
+        let Some(kept) = chain_records(&self.answers, name) else {
+            // Only an attacker makes such a chain.
+            self.code = ResponseCode::ServFail;
+            self.answers.clear();
+            self.authorities.clear();
+            return;
+        };
+        let mut index = 0..;
+        self.answers.retain(|_| index.next().is_some_and(|i| kept.contains(&i)));
+        self.authorities.retain(is_proof);
+        for record in self.answers.iter_mut().chain(&mut self.authorities) {
+            recase_record(record, name);
+        }
+    }
+
+    /// Make the TTLs of an upstream answer fit the rules of RFC 2181.
+    pub fn tidy_ttls(&mut self) {
+        // A TTL with the top bit set is zero (RFC 2181 section 8).
+        let records = self.answers.iter_mut().chain(&mut self.authorities);
+        records.filter(|r| r.ttl > MAX_WIRE_TTL).for_each(|r| r.ttl = 0);
+        equalize(&mut self.answers);
+        equalize(&mut self.authorities);
+    }
+
     fn memory(&self) -> Option<usize> {
         memory(self.answers.iter().chain(&self.authorities), MAX_ANSWER)
+    }
+}
+
+/// The indexes of the records that belong to `name` and to its CNAME and DNAME chain, in any order.
+/// `None` if the chain has more than `MAX_CHAIN` names. The cost is linear in the number of records.
+fn chain_records(records: &[Record], name: &Name) -> Option<HashSet<usize>> {
+    let (mut owners, mut dnames) = (HashMap::<Name, Vec<usize>>::new(), HashMap::<Name, Vec<usize>>::new());
+    for (index, record) in records.iter().enumerate() {
+        // A DNAME record is for the names below its owner.
+        let map = if set_type(record) == RecordType::DNAME { &mut dnames } else { &mut owners };
+        map.entry(record.name.clone()).or_default().push(index);
+    }
+    let mut names = vec![name.clone()];
+    let mut kept = HashSet::new();
+    let mut next = 0;
+    while let Some(name) = names.get(next).cloned() {
+        next += 1;
+        let mut found = owners.remove(&name).unwrap_or_default();
+        let mut above = name;
+        while !dnames.is_empty() {
+            found.extend(dnames.remove(&above).unwrap_or_default());
+            if above.is_root() || above.num_labels() == 0 {
+                break;
+            }
+            above = above.base_name();
+        }
+        for index in found {
+            kept.insert(index);
+            if let RData::CNAME(target) = &records[index].data
+                && !names.contains(&target.0)
+            {
+                if names.len() == MAX_CHAIN {
+                    return None;
+                }
+                names.push(target.0.clone());
+            }
+        }
+    }
+    Some(kept)
+}
+
+/// Give the names of a record the case of `query`. The data changes only for the types whose names
+/// DNSSEC signs in lower case (RFC 4034 section 6.2), so the signatures stay correct.
+fn recase_record(record: &mut Record, query: &Name) {
+    let fix = |name: &mut Name| {
+        if let Some(own) = recase(name, query) {
+            *name = own;
+        }
+    };
+    fix(&mut record.name);
+    match &mut record.data {
+        RData::CNAME(target) => fix(&mut target.0),
+        RData::NS(target) => fix(&mut target.0),
+        RData::PTR(target) => fix(&mut target.0),
+        RData::MX(mx) => fix(&mut mx.exchange),
+        RData::SRV(srv) => fix(&mut srv.target),
+        RData::SOA(soa) => {
+            fix(&mut soa.mname);
+            fix(&mut soa.rname);
+        }
+        _ => {}
+    }
+}
+
+/// The name with the case of `query` for the labels that both have at the end. The server can
+/// compress a name to the labels of the query, and then they have its random case (0x20).
+/// `None` if nothing changes.
+fn recase(name: &Name, query: &Name) -> Option<Name> {
+    let (own, theirs): (Vec<&[u8]>, Vec<&[u8]>) = (name.iter().collect(), query.iter().collect());
+    let pairs = || own.iter().rev().zip(theirs.iter().rev());
+    let same = pairs().take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
+    if pairs().take(same).all(|(a, b)| a == b) {
+        return None;
+    }
+    let mut labels = own[..own.len() - same].to_vec();
+    labels.extend(&theirs[theirs.len() - same..]);
+    let mut found = Name::from_labels(labels).ok()?;
+    found.set_fqdn(name.is_fqdn());
+    Some(found)
+}
+
+/// If a record of the authorities is part of the proof of a negative answer.
+fn is_proof(record: &Record) -> bool {
+    let proof = [RecordType::SOA, RecordType::NSEC, RecordType::NSEC3];
+    match &record.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(signature)) => proof.contains(&signature.input().type_covered),
+        data => proof.contains(&data.record_type()),
+    }
+}
+
+/// The type that a record belongs to for its record set. A signature belongs to the set that it covers.
+fn set_type(record: &Record) -> RecordType {
+    match &record.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(signature)) => signature.input().type_covered,
+        _ => record.record_type(),
+    }
+}
+
+/// Give all records of one record set the lowest TTL of the set (RFC 2181 section 5.2).
+fn equalize(records: &mut [Record]) {
+    if records.len() < 2 {
+        return;
+    }
+    let mut lowest: HashMap<(&Name, RecordType, DNSClass), u32> = HashMap::new();
+    for record in records.iter() {
+        let ttl = lowest.entry((&record.name, set_type(record), record.dns_class)).or_insert(record.ttl);
+        *ttl = (*ttl).min(record.ttl);
+    }
+    let ttls: Vec<u32> = records.iter().map(|r| lowest[&(&r.name, set_type(r), r.dns_class)]).collect();
+    for (record, ttl) in records.iter_mut().zip(ttls) {
+        record.ttl = ttl;
     }
 }
 
@@ -201,7 +361,7 @@ impl Cache {
         store.entries.insert(key, Entry { answer, stored: now, expires, bytes });
     }
 
-    /// The answer with its TTLs reduced by its age. An expired answer has a TTL of 0.
+    /// The answer with its TTLs reduced by its age. An expired answer has a TTL of 30.
     pub fn get(&self, key: &Key, now: Instant) -> Option<Hit> {
         let store = self.store();
         let entry = store.entries.get(key)?;
@@ -212,8 +372,8 @@ impl Cache {
         let age = u32::try_from(now.saturating_duration_since(entry.stored).as_secs()).unwrap_or(u32::MAX);
         let mut answer = entry.answer.clone();
         for record in answer.answers.iter_mut().chain(&mut answer.authorities) {
-            // The same as dnsmasq: a client must not keep an expired record.
-            record.ttl = if stale { 0 } else { record.ttl.saturating_sub(age) };
+            // A client must not keep an expired record for long (RFC 8767 section 4).
+            record.ttl = if stale { STALE_TTL } else { record.ttl.saturating_sub(age) };
         }
         // The signatures can be old, and a new answer can fail to validate.
         answer.secure &= !stale;
@@ -226,7 +386,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_server::proto::rr::rdata::{A, CNAME, SOA};
+    use hickory_server::proto::rr::rdata::{A, CNAME, MX, NS, NULL, PTR, SOA};
     use hickory_server::proto::rr::{Name, RData};
     use hickory_server::proto::serialize::binary::{BinDecodable, BinDecoder};
 
@@ -265,7 +425,7 @@ mod tests {
         let (cache, start) = (Cache::new(10, Duration::from_secs(100)), Instant::now());
         cache.insert(key("a.example"), &answer(vec![a(60)]), start);
         let hit = cache.get(&key("a.example"), after(start, 60)).unwrap();
-        assert!(hit.stale && hit.answer.answers[0].ttl == 0);
+        assert!(hit.stale && hit.answer.answers[0].ttl == STALE_TTL);
         assert!(cache.get(&key("a.example"), after(start, 159)).is_some());
         assert!(cache.get(&key("a.example"), after(start, 160)).is_none());
     }
@@ -287,6 +447,166 @@ mod tests {
         assert!(cache.get(&key("a.example"), start).is_some());
         cache.insert(key("a.example"), &answer(vec![a(0)]), start);
         assert!(cache.get(&key("a.example"), start).is_none());
+    }
+
+    #[test]
+    fn a_ttl_with_the_top_bit_is_zero_and_the_answer_is_not_kept() {
+        for ttl in [0x8000_0000, 0x8000_0005, u32::MAX] {
+            let (cache, start) = (cache(10), Instant::now());
+            let mut found = answer(vec![a(ttl), a(100)]);
+            found.tidy_ttls();
+            assert!(found.answers.iter().all(|r| r.ttl == 0), "{ttl:#x}");
+            cache.insert(key("a.example"), &found, start);
+            assert!(cache.get(&key("a.example"), start).is_none(), "{ttl:#x}");
+        }
+        let mut found = answer(vec![a(0x7FFF_FFFF)]);
+        found.tidy_ttls();
+        assert_eq!(found.answers[0].ttl, 0x7FFF_FFFF);
+    }
+
+    /// The data of a DNAME record. Hickory has no type for it, and the tests do not use the target.
+    fn dname_data() -> RData {
+        RData::Unknown { code: RecordType::DNAME, rdata: NULL::new() }
+    }
+
+    fn at(owner: &str, data: RData) -> Record {
+        Record::from_rdata(Name::from_ascii(owner).unwrap(), 60, data)
+    }
+
+    fn address(owner: &str) -> Record {
+        at(owner, RData::A(A::new(192, 0, 2, 9)))
+    }
+
+    fn owners(records: &[Record]) -> Vec<String> {
+        records.iter().map(|r| r.name.to_ascii()).collect()
+    }
+
+    #[test]
+    fn records_of_other_names_do_not_stay() {
+        let alias = at("a.example.", RData::CNAME(CNAME(Name::from_ascii("b.example.").unwrap())));
+        // The address comes before the alias. An unrelated record is first and last.
+        let mut found =
+            answer(vec![address("bank.example."), address("b.example."), alias, address("bank.example.")]);
+        found.authorities = vec![address("bank.example.")];
+        found.keep_related(&name());
+        assert_eq!(owners(&found.answers), ["b.example.", "a.example."]);
+        assert!(found.authorities.is_empty());
+    }
+
+    #[test]
+    fn a_dname_chain_and_a_proof_stay() {
+        let target = |text: &str| RData::CNAME(CNAME(Name::from_ascii(text).unwrap()));
+        let dname = at("d.example.", dname_data());
+        let asked = Name::from_ascii("www.d.example.").unwrap();
+        let mut found = answer(vec![
+            dname,
+            at("www.d.example.", target("www.e.example.")),
+            address("www.e.example."),
+            address("other.e.example."),
+            at("other.example.", dname_data()),
+        ]);
+        found.keep_related(&asked);
+        assert_eq!(owners(&found.answers), ["d.example.", "www.d.example.", "www.e.example."]);
+        let soa = SOA::new(name(), name(), 1, 1, 1, 1, 60);
+        let mut negative = Answer {
+            authorities: vec![at("example.", RData::SOA(soa)), address("x.example.")],
+            ..answer(Vec::new())
+        };
+        negative.keep_related(&name());
+        assert_eq!(owners(&negative.authorities), ["example."]);
+    }
+
+    #[test]
+    fn a_signature_stays_with_its_records_only() {
+        let signature = |owner: &str| {
+            let data = [&[0, 1, 13, 2, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0][..], &[7; 64]].concat();
+            let mut record = wire_record(46, &data);
+            record.name = Name::from_ascii(owner).unwrap();
+            record
+        };
+        let mut found =
+            answer(vec![address("a.example."), signature("a.example."), signature("bank.example.")]);
+        found.keep_related(&name());
+        assert_eq!(owners(&found.answers), ["a.example.", "a.example."]);
+    }
+
+    #[test]
+    fn the_records_of_the_query_name_get_its_case() {
+        let asked = Name::from_ascii("www.a.Example.").unwrap();
+        let alias = RData::CNAME(CNAME(Name::from_ascii("host.A.EXAMPLE.").unwrap()));
+        let mut found = answer(vec![at("WWW.A.eXAMPLE.", alias), address("HOST.a.example.")]);
+        found.keep_related(&asked);
+        assert!(found.answers[0].name.eq_case(&asked));
+        let RData::CNAME(target) = &found.answers[0].data else { panic!() };
+        assert!(target.0.eq_case(&Name::from_ascii("host.a.Example.").unwrap()));
+        assert!(found.answers[1].name.eq_case(&Name::from_ascii("HOST.a.Example.").unwrap()));
+    }
+
+    #[test]
+    fn a_long_chain_in_reverse_order_costs_little_and_fails() {
+        let name = |n: usize| Name::from_ascii(format!("c{n}.example.")).unwrap();
+        let link = |n: usize| at(&format!("c{n}.example."), RData::CNAME(CNAME(name(n + 1))));
+        // The chain starts at c0, and the records come from the end to the start.
+        let records: Vec<Record> = (0..2000).rev().map(link).collect();
+        let mut found = answer(records);
+        let start = Instant::now();
+        found.keep_related(&name(0));
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(found.code == ResponseCode::ServFail && found.answers.is_empty());
+    }
+
+    #[test]
+    fn a_chain_of_normal_length_stays_in_any_order() {
+        let name = |n: usize| Name::from_ascii(format!("c{n}.example.")).unwrap();
+        let link = |n: usize| at(&format!("c{n}.example."), RData::CNAME(CNAME(name(n + 1))));
+        let mut found = answer((0..10).rev().map(link).collect());
+        found.keep_related(&name(0));
+        assert!(found.code == ResponseCode::NoError && found.answers.len() == 10);
+    }
+
+    #[test]
+    fn names_in_data_and_authorities_get_the_case_of_the_client() {
+        let low = |text: &str| Name::from_ascii(text).unwrap();
+        let asked = low("a.Example.");
+        let mx = at("A.EXAMPLE.", RData::MX(MX::new(10, low("MAIL.EXAMPLE."))));
+        let ns = at("A.EXAMPLE.", RData::NS(NS(low("NS.EXAMPLE."))));
+        let ptr = at("A.EXAMPLE.", RData::PTR(PTR(low("H.EXAMPLE."))));
+        let soa = SOA::new(low("NS.EXAMPLE."), low("ADMIN.EXAMPLE."), 1, 1, 1, 1, 60);
+        let mut found =
+            Answer { authorities: vec![at("EXAMPLE.", RData::SOA(soa))], ..answer(vec![mx, ns, ptr]) };
+        found.keep_related(&asked);
+        let same = |found: &Name, text: &str| assert!(found.eq_case(&low(text)), "{found}");
+        let RData::MX(mx) = &found.answers[0].data else { panic!() };
+        same(&mx.exchange, "MAIL.Example.");
+        let RData::NS(ns) = &found.answers[1].data else { panic!() };
+        same(&ns.0, "NS.Example.");
+        let RData::PTR(ptr) = &found.answers[2].data else { panic!() };
+        same(&ptr.0, "H.Example.");
+        same(&found.authorities[0].name, "Example.");
+        let RData::SOA(soa) = &found.authorities[0].data else { panic!() };
+        same(&soa.mname, "NS.Example.");
+        same(&soa.rname, "ADMIN.Example.");
+    }
+
+    #[test]
+    fn records_of_one_set_get_the_lowest_ttl() {
+        let other =
+            Record::from_rdata(Name::from_ascii("b.example.").unwrap(), 900, RData::A(A::new(192, 0, 2, 2)));
+        let mut found = answer(vec![a(100), a(900), other]);
+        found.authorities = vec![a(50), a(70)];
+        found.tidy_ttls();
+        let ttls = |records: &[Record]| records.iter().map(|r| r.ttl).collect::<Vec<_>>();
+        assert_eq!(ttls(&found.answers), [100, 100, 900]);
+        assert_eq!(ttls(&found.authorities), [50, 50]);
+    }
+
+    #[test]
+    fn a_signature_has_the_ttl_of_the_set_that_it_covers() {
+        // The type covered is A, the algorithm 13, and the signer is the root.
+        let data = [&[0, 1, 13, 2, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0][..], &[7; 64]].concat();
+        let mut found = answer(vec![a(300), wire_record(46, &data), a(200)]);
+        found.tidy_ttls();
+        assert!(found.answers.iter().all(|r| r.ttl == 60), "{:?}", found.answers);
     }
 
     #[test]
@@ -330,6 +650,16 @@ mod tests {
         assert!(cache.get(&key("short.example"), start).is_none());
         assert!(cache.get(&key("long.example"), start).is_some());
         assert!(cache.get(&key("new.example"), start).is_some());
+    }
+
+    #[test]
+    fn an_answer_with_signatures_has_its_own_key() {
+        let (cache, start) = (cache(10), Instant::now());
+        let signed = key("a.example").signed(true);
+        cache.insert(signed.clone(), &answer(vec![a(60)]), start);
+        assert!(cache.get(&key("a.example"), start).is_none());
+        assert!(cache.get(&signed, start).is_some());
+        assert!(signed.dnssec_ok() && !key("a.example").dnssec_ok());
     }
 
     #[test]

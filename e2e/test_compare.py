@@ -176,6 +176,28 @@ class TestCompare(E2ETestCase):
         self.then_exit_code(0)
         assert self.pihole.logins == 1
 
+    def test_password_over_http(self) -> None:
+        """Warn when the password goes over http.
+
+        Given a Pi-hole with an http URL that needs a password
+        When the user gives a password file
+        Then a warning says that the password goes as clear text
+        """
+        self.pihole.password = "secret"
+        self.given_file("password", "secret\n")
+        self.when_compare("ok.example\n", "--password-file", "password")
+        self.then_error_has("--pihole: the password goes as clear text")
+
+    def test_no_password_no_warning(self) -> None:
+        """Do not warn without a password.
+
+        Given a Pi-hole with an http URL that needs no password
+        When the user compares with no password file
+        Then there is no warning
+        """
+        self.when_compare("ok.example\n")
+        assert "clear text" not in self.result.stderr
+
     def test_pihole_fails(self) -> None:
         """Stop if Pi-hole does not answer.
 

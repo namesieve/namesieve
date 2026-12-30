@@ -1,17 +1,20 @@
 """Scenarios of DNSSEC validation."""
 
+import os
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import dns.flags
 import dns.message
 import dns.name
+import dns.query
 import dns.rdatatype
 import pytest
 
 from base import E2ETestCase
-from signed import ADDRESS, SignedZone
+from signed import ADDRESS, ChildZone, SignedZone
 from stub import StubUpstream
 
 
@@ -42,10 +45,10 @@ class LargeUpstream(StubUpstream):
     def __init__(self, zone: SignedZone, count: int) -> None:
         """Prepare `count` records."""
         self.count = count
-        # The name is a pointer to the question.
+        # The name is a pointer to the question. Addresses: 203.0.n.n.
         head = b"\xc0\x0c" + struct.pack("!HHIH", dns.rdatatype.A, 1, 300, 4)
         self.body = b"".join(
-            head + b"\xc6\x12" + n.to_bytes(2, "big") for n in range(count)
+            head + b"\xcb\x00" + n.to_bytes(2, "big") for n in range(count)
         )
         super().__init__({}, zone, tcp=True)
 
@@ -253,11 +256,11 @@ class TestDnssec(E2ETestCase):
 
         Given an upstream with an unsigned private reverse zone
         When a client asks for the SOA record of the zone
-        Then the reply is NXDOMAIN and not SERVFAIL
+        Then the server answers it and the reply is not SERVFAIL
         """
         self.serve()
         self.when_query("168.192.in-addr.arpa", "SOA", ad=True)
-        self.then_code_is("NXDOMAIN")
+        self.then_code_is("NOERROR")
         self.then_authentic(False)
 
     def test_negative_trust_anchor(self) -> None:
@@ -278,6 +281,25 @@ class TestDnssec(E2ETestCase):
         self.when_query("naked.signed.test")
         self.then_code_is("SERVFAIL")
 
+    @pytest.mark.parametrize(
+        "until, code", [("2099-12-31", "NOERROR"), ("2020-01-01", "SERVFAIL")]
+    )
+    def test_negative_trust_anchor_with_end(
+        self, until: str, code: str
+    ) -> None:
+        """Validate the names again when a negative trust anchor ends.
+
+        Given an anchor with an end time that is in the future or past
+        When a client asks for the name, which does not validate
+        Then the reply is SERVFAIL only after the end time
+        """
+        entry = f'{{ domain = "bogus.signed.test", until = "{until}" }}'
+        self.serve(f"negative_trust_anchors = [{entry}]")
+        self.when_query("bogus.signed.test", ad=True)
+        self.then_code_is(code)
+        self.then_answers_are(*(["192.0.2.66"] if code == "NOERROR" else []))
+        self.then_authentic(False)
+
     def test_chain_queries_are_cached(self) -> None:
         """Ask the upstream for the keys of a zone only one time.
 
@@ -291,6 +313,189 @@ class TestDnssec(E2ETestCase):
             self.then_answers_are(ADDRESS)
         self.then_upstream_count("signed.test", "DNSKEY", 1)
         self.then_upstream_count("plain.signed.test", "DS", 1)
+
+    def serve_child(self, label: str, **options) -> ChildZone:
+        """Start the server and an upstream with a zone below signed.test."""
+        zone = SignedZone()
+        child = zone.child(label, **options)
+        # The replies of the attack are too large for UDP.
+        self.upstream = StubUpstream({}, zone, tcp=True)
+        self.given_file("anchor.key", zone.anchor())
+        self.when_serving(config(self.upstream.port))
+        return child
+
+    def test_queries_of_the_validation_have_cd(self) -> None:
+        """Set CD on all queries to the upstream.
+
+        Given a signed zone and a zone below it
+        When a client asks for a name without the CD flag
+        Then each query to the upstream has the CD flag
+        """
+        self.serve_child("child")
+        self.when_query("www.child.signed.test", ad=True)
+        self.then_authentic(True)
+        self.then_upstream_count("child.signed.test", "DS", 2)
+        assert self.upstream.checked == set()
+
+    @pytest.mark.parametrize("keys", ["unsigned", "expired", "other"])
+    @pytest.mark.parametrize("secure", [False, True])
+    def test_bad_keys(self, keys: str, secure: bool) -> None:
+        """Check the DNSKEY set only below a secure delegation.
+
+        Given a zone with a DNSKEY set that has no good signature
+        When a client asks for a name in it
+        Then the reply is SERVFAIL if the zone has a DS record
+        And without a DS record it is the address without the AD flag
+        """
+        digests = ("SHA256",) if secure else ()
+        self.serve_child("child", keys=keys, digests=digests)
+        self.when_query("www.child.signed.test", ad=True)
+        self.then_code_is("SERVFAIL" if secure else "NOERROR")
+        self.then_answers_are(*([] if secure else [ADDRESS]))
+        self.then_authentic(False)
+
+    @pytest.mark.parametrize("ttl", [300, 0])
+    @pytest.mark.parametrize(
+        "digests, wrong, code",
+        [
+            (("SHA1",), ("SHA256",), "SERVFAIL"),
+            (("SHA1", "SHA256"), (), "NOERROR"),
+            (("SHA1",), (), "NOERROR"),
+        ],
+    )
+    def test_sha1_digest(
+        self,
+        digests: tuple[str, ...],
+        wrong: tuple[str, ...],
+        code: str,
+        ttl: int,
+    ) -> None:
+        """Do not use a SHA-1 digest next to a stronger one.
+
+        Given a zone with a right SHA-1 digest in its DS set
+        When the set also has a wrong, a right or no SHA-256 digest
+        Then the reply is SERVFAIL only for the wrong one
+        And a TTL of 0 does not change this
+        """
+        child = self.serve_child("child", digests=digests, wrong=wrong)
+        child.ttl = ttl
+        self.when_query("www.child.signed.test", ad=True)
+        self.then_code_is(code)
+        self.then_authentic(code == "NOERROR")
+
+    @pytest.mark.parametrize("lifetime", [3600, -60])
+    def test_rsasha1_zone(self, lifetime: int) -> None:
+        """Treat a zone with RSASHA1 as not signed.
+
+        Given a zone with RSASHA1 and good or expired signatures
+        And a zone with a good algorithm below it
+        When a client asks for a name in each zone
+        Then the replies have the address and no AD flag
+        """
+        child = self.serve_child("old", algorithm="RSASHA1")
+        child.lifetime = lifetime
+        child.child("new")
+        for name in ("www.old", "www.new.old", "www2.new.old"):
+            self.when_query(f"{name}.signed.test", ad=True)
+            self.then_answers_are(ADDRESS)
+            self.then_authentic(False)
+
+    def test_false_ds_record_for_rsasha1(self) -> None:
+        """Do not accept a false DS set for RSASHA1.
+
+        Given a DS set for RSASHA1 without a signature
+        When a client asks for a name in the zone
+        Then the reply is SERVFAIL
+        """
+        child = self.serve_child("old", algorithm="RSASHA1")
+        child.lifetime, child.ds_signed = -60, False
+        self.when_query("www.old.signed.test")
+        self.then_code_is("SERVFAIL")
+
+    @pytest.mark.parametrize(
+        "iterations, code",
+        [
+            (0, "NOERROR"),
+            (51, "NOERROR"),
+            (150, "NOERROR"),
+            (151, "SERVFAIL"),
+        ],
+    )
+    def test_nsec3_iterations(self, iterations: int, code: str) -> None:
+        """Use one limit for the iterations of NSEC3.
+
+        Given a zone that proves with NSEC3 that a type does not exist
+        When a client asks for this type
+        Then the reply has the AD flag up to 150 iterations
+        And it is SERVFAIL above this limit
+        """
+        self.serve_child("child", iterations=iterations)
+        self.when_query("www.child.signed.test", "AAAA", ad=True)
+        self.then_code_is(code)
+        self.then_answers_are()
+        self.then_authentic(code == "NOERROR")
+
+    def test_many_false_signatures(self) -> None:
+        """Limit the CPU time for one query.
+
+        Given 4 zones below each other with 7 false signatures in each set
+        When a client asks for a name in the last zone
+        Then the server uses a small CPU time, and does not stop
+        """
+        attack = {"algorithm": "ECDSAP384SHA384", "false": 7}
+        child = self.serve_child("a", **attack)
+        child.child("b", **attack).child("c", **attack).child("d", **attack)
+        before = self.cpu_time()
+        self.when_query("www.d.c.b.a.signed.test", ad=True)
+        used = self.cpu_time() - before
+        print(f"used {used} s")
+        # Without the limit, the time grows 8 times for each zone.
+        assert used < 3
+        self.when_query("www.signed.test", ad=True)
+        self.then_authentic(True)
+
+    def test_too_many_false_signatures(self) -> None:
+        """Refuse an answer that needs too many checks.
+
+        Given a zone with 60 false signatures in each set
+        When a client asks for a name in it
+        Then the reply is SERVFAIL and a warning has the reason
+        """
+        self.serve_child("a", algorithm="ECDSAP384SHA384", false=60)
+        self.when_query("www.a.signed.test")
+        self.then_code_is("SERVFAIL")
+        self.then_server_logs("too many signature checks")
+
+    def cpu_time(self) -> float:
+        """Return the CPU time of the server in seconds."""
+        stat = Path(f"/proc/{self.server.pid}/stat").read_text("ascii")
+        fields = stat.rpartition(")")[2].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    def test_silent_name_server(self) -> None:
+        """Do not let slow names stop the others.
+
+        Given 40 queries for names that get no reply
+        When a client asks for a name of a signed zone
+        Then the reply comes before the others end
+        """
+        self.serve()
+        with ThreadPoolExecutor(40) as pool:
+            slow = [
+                pool.submit(
+                    dns.query.udp,
+                    dns.message.make_query(f"silent{n}.signed.test", "A"),
+                    "127.0.0.1",
+                    port=self.ports[0],
+                    timeout=60,
+                )
+                for n in range(40)
+            ]
+            while len(self.upstream.queries) < 40:
+                time.sleep(0.05)
+            self.when_query("www.signed.test", ad=True)
+            self.then_authentic(True)
+            assert not any(query.done() for query in slow)
 
     @pytest.mark.xfail(strict=True, reason="known NSEC defect")
     def test_wildcard_answer(self) -> None:

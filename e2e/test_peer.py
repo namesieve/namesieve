@@ -3,6 +3,7 @@
 import datetime
 import json
 import socket
+import ssl
 import time
 import urllib.request
 from pathlib import Path
@@ -356,3 +357,46 @@ class TestPeer(E2ETestCase):
         self.one.then_metric_becomes("namesieve_peer_up 0")
         self.one.when_query("ads.example.com")
         self.one.then_answers_are("0.0.0.0")
+
+    def test_a_probe_changes_nothing(self) -> None:
+        """Answer the updater of the peer host and take nothing from it.
+
+        Given one instance
+        When a client with the key of the peer sends a probe with a switch
+        Then it gets the state of the instance
+        And the instance does not take the switch
+        And a normal message with the same switch is taken
+        """
+        self.start_one()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.load_cert_chain(
+            self.one.workdir.parent / "two.pem",
+            self.one.workdir.parent / "two.key",
+        )
+        context.set_alpn_protocols(["namesieve-peer/1"])
+        address = ("127.0.0.1", self.ports_of_peers[0])
+
+        def exchange(probe: bool) -> dict:
+            message = {
+                "version": "0.0.1",
+                "config": "",
+                "lists": {},
+                "lights_out": {
+                    "kids": {"version": int(time.time() * 1000), "on": True}
+                },
+            }
+            if probe:
+                message["probe"] = True
+            with context.wrap_socket(socket.create_connection(address)) as s:
+                s.sendall(json.dumps(message).encode() + b"\n")
+                return json.loads(s.makefile("rb").readline())
+
+        state = exchange(probe=True)
+        assert state["version"]
+        assert "probe" not in state
+        self.one.then_status_becomes("default: off", "kids: off")
+        time.sleep(1)
+        exchange(probe=False)
+        self.one.then_status_becomes("default: off", "kids: on")

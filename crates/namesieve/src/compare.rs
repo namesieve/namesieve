@@ -174,6 +174,9 @@ pub fn run(
     password_file: Option<PathBuf>,
     names_file: &Path,
 ) -> Result<String, String> {
+    if password_file.is_some() && url.starts_with("http://") {
+        crate::log::write(format!("warning: {}", namesieve_core::config::clear_password_warning("--pihole")));
+    }
     let text = std::fs::read_to_string(names_file)
         .map_err(|e| format!("error: cannot read {}: {e}", names_file.display()))?;
     let loaded = Arc::new(crate::load_config(config)?);

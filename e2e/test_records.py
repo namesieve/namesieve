@@ -331,6 +331,19 @@ class TestRecords(E2ETestCase):
                 "not a valid `caa`",
             ),
             (
+                'name = "a.example"\nhttps = "1 . mandatory=alpn port=1"',
+                "has no `alpn`",
+            ),
+            (
+                'name = "a.example"\nsvcb = "1 . mandatory=mandatory"',
+                "in its own list",
+            ),
+            (
+                'name = "a.example"\nmx = "0 ."\n'
+                '[[records]]\nname = "a.example"\nmx = "10 b.example."',
+                "null MX record must be the only",
+            ),
+            (
                 'name = "a.example"\nhttps = "0 b.example. port=443"',
                 "priority 0 takes no parameters",
             ),

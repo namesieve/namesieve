@@ -3,7 +3,7 @@
 use crate::handler::{Current, Handler};
 use crate::lights::{self, Switch, Switches};
 use crate::{log, metrics, tls};
-use namesieve_core::config::Peer;
+use namesieve_core::config::{Config, Peer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
@@ -22,6 +22,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: u64 = 256 << 10;
 /// Shortest time between two exchanges in one direction.
 const GAP: Duration = Duration::from_millis(500);
+/// Tries of the updater, and the pause between them. The peer answers one connection at a time.
+const ASK_TRIES: usize = 3;
+const ASK_PAUSE: Duration = Duration::from_secs(1);
 
 /// All that one instance tells the other. An unknown key is ignored, so that versions can differ.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,10 @@ struct State {
     /// The version that the updater must keep.
     #[serde(default)]
     pin: Option<String>,
+    /// A question of the updater of the peer host. The answer is the state, and nothing is taken.
+    /// An older program ignores this key, and takes the message as a normal one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    probe: bool,
 }
 
 /// The hash of each list that is in use now.
@@ -68,6 +75,62 @@ fn change_status(change: impl FnOnce(&mut Status)) {
 pub fn status() -> String {
     let status = STATUS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     serde_json::to_string(&status).unwrap_or_default() + "\n"
+}
+
+/// Ask the peer for its state, over the pinned connection. For the updater of this host.
+///
+/// The reply comes from the peer, and not from the server of this host. A bad local server cannot change it.
+/// An older peer takes this as a normal exchange, and so sees a short run time of this host for a moment.
+pub fn ask(config: &Config, config_path: &Path) -> Result<Status, Asked> {
+    let peer = config.peer().ok_or_else(|| Asked::Setup("the config has no [peer]".into()))?;
+    let (_, client) = tls::peer(peer, config_path).map_err(Asked::Setup)?;
+    let question = State {
+        version: crate::VERSION.into(),
+        config: hash(config.shared_text().as_bytes()),
+        pin: config.update().and_then(|update| update.pin.clone()),
+        probe: true,
+        ..State::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Asked::Setup(e.to_string()))?;
+    let connector = TlsConnector::from(client);
+    let mut last = String::new();
+    for _ in 0..ASK_TRIES {
+        let exchange = async {
+            let stream = TcpStream::connect(peer.address).await?;
+            let mut stream = connector.connect(ServerName::from(peer.address.ip()), stream).await?;
+            send(&mut stream, &question).await?;
+            receive(&mut stream).await
+        };
+        match runtime.block_on(async { timeout(TIMEOUT, exchange).await }) {
+            Ok(Ok(theirs)) => return Ok(status_of(&theirs)),
+            Ok(Err(e)) => last = e.to_string(),
+            Err(_) => last = "no answer in time".into(),
+        }
+        std::thread::sleep(ASK_PAUSE);
+    }
+    Err(Asked::Down(format!("the peer does not answer: {last}")))
+}
+
+/// Why `ask` has no state.
+#[derive(Debug)]
+pub enum Asked {
+    /// The setup of this host is wrong, for example a missing key. The operator must correct it.
+    Setup(String),
+    /// The peer does not answer.
+    Down(String),
+}
+
+/// What the updater needs from a state of the peer.
+fn status_of(theirs: &State) -> Status {
+    Status {
+        up: true,
+        version: shorten(&theirs.version, 40),
+        uptime: theirs.uptime,
+        pin: theirs.pin.as_deref().map(|pin| shorten(pin, 40)),
+    }
 }
 
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -125,7 +188,9 @@ async fn serve(link: Arc<Link>, listener: TcpListener, tls: TlsAcceptor) {
         let answer = async {
             let mut stream = tls.accept(stream).await?;
             let theirs = receive(&mut stream).await?;
-            take(&link, theirs).await?;
+            if !theirs.probe {
+                take(&link, theirs).await?;
+            }
             send(&mut stream, &link.state()).await?;
             stream.shutdown().await
         };
@@ -182,6 +247,7 @@ impl Link {
             lists: LISTS.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             lights_out: self.switches.known(config),
             pin: config.update().and_then(|update| update.pin.clone()),
+            probe: false,
         }
     }
 
@@ -289,6 +355,29 @@ mod tests {
         let wrong = format!("{{\"version\":\"1\",\"config\":[\"{}\"]}}\n", "x".repeat(9000));
         let error = receive(&mut wrong.as_bytes()).await.unwrap_err();
         assert_eq!(error.to_string(), "the message is not valid");
+    }
+
+    #[test]
+    fn a_probe_is_compatible_with_older_programs() {
+        // An older peer sees a normal state: the key `probe` exists only in a question.
+        let normal = serde_json::to_string(&State::default()).unwrap();
+        assert!(!normal.contains("probe"));
+        // A message of 0.1.65 has no such key.
+        let old = r#"{"version":"0.1.65","config":"a","lists":{},"lights_out":{}}"#;
+        assert!(!serde_json::from_str::<State>(old).unwrap().probe);
+        let question = State { probe: true, ..State::default() };
+        let text = serde_json::to_string(&question).unwrap();
+        assert!(serde_json::from_str::<State>(&text).unwrap().probe);
+    }
+
+    #[test]
+    fn the_updater_takes_only_what_the_peer_says() {
+        let theirs = State { version: "0.1.9".into(), uptime: 7, pin: Some("p".into()), ..State::default() };
+        let status = status_of(&theirs);
+        assert!(status.up);
+        assert_eq!((status.version.as_str(), status.uptime, status.pin.as_deref()), ("0.1.9", 7, Some("p")));
+        let long = State { version: "1".repeat(500), ..State::default() };
+        assert_eq!(status_of(&long).version.len(), 40);
     }
 
     #[test]

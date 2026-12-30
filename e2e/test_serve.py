@@ -440,14 +440,14 @@ class TestServe(E2ETestCase):
 
         Given an answer in the cache that has expired
         When a client asks for the name again
-        Then the reply is the old address with a TTL of 0
+        Then the reply is the old address with a TTL of 30
         And a later reply has the new address
         """
         self.serve_short_ttl()
         self.when_address_changes(after=2)
         self.when_query("www.example.test")
         self.then_answers_are("192.0.2.80")
-        assert self.reply.answer[0].ttl == 0
+        assert self.reply.answer[0].ttl == 30
         deadline = time.monotonic() + 10
         while self.reply.answer[0][0].to_text() != "192.0.2.81":
             assert time.monotonic() < deadline, "no refresh"

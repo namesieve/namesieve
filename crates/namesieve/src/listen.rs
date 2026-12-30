@@ -19,6 +19,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
@@ -28,8 +29,10 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
-/// Time that an idle TCP connection stays open.
+/// Time for a TLS handshake, for the rest of a message after its start, and for a write.
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Seconds that an idle TCP connection stays open (`dns.tcp_idle_seconds`). A restart changes it.
+static TCP_IDLE: AtomicU32 = AtomicU32::new(10);
 /// Most TCP connections of one client, so that one client cannot use all of them.
 const MAX_PER_CLIENT: usize = 16;
 /// Most queries of one TCP connection that are in work at the same time.
@@ -159,6 +162,17 @@ impl Drop for Open {
     }
 }
 
+/// The time that an idle TCP or DoT connection stays open.
+pub fn tcp_idle() -> Duration {
+    Duration::from_secs(TCP_IDLE.load(Ordering::Relaxed).into())
+}
+
+/// Keep the idle time of the config at the start. The listeners and the replies use it.
+fn remember_idle(handler: &Current) {
+    let idle = handler.read().unwrap_or_else(PoisonError::into_inner).config().tcp_idle();
+    TCP_IDLE.store(u32::try_from(idle.as_secs()).unwrap_or(u32::MAX), Ordering::Relaxed);
+}
+
 /// Serve UDP and TCP on one address. Return the address with the port that is in use.
 ///
 /// The tasks end only after an error on the UDP socket.
@@ -168,6 +182,7 @@ pub fn start(
     address: SocketAddr,
     connections: &Arc<Connections>,
 ) -> io::Result<SocketAddr> {
+    remember_idle(handler);
     let (udp, tcp) = bind_pair(address, bind)?;
     let udp = UdpSocket::from_std(udp.into())?;
     let address = udp.local_addr()?;
@@ -185,6 +200,7 @@ pub fn start_tls(
     address: SocketAddr,
     connections: &Arc<Connections>,
 ) -> io::Result<SocketAddr> {
+    remember_idle(handler);
     let tcp = bind(address, Type::STREAM)?;
     tcp.listen(1024)?;
     let tcp = TcpListener::from_std(tcp.into())?;
@@ -267,6 +283,7 @@ async fn serve_udp(socket: Arc<(UdpSocket, UdpSocketState)>, handler: Arc<Curren
             let handler = handler.read().unwrap_or_else(PoisonError::into_inner);
             (handler.config().permits(client), handler.config().udp_replies())
         };
+
         // The kernel can join datagrams of one sender. Each has the length `stride`.
         for datagram in buffer[..meta.len].chunks(meta.stride.max(1)) {
             if !permitted {
@@ -349,12 +366,13 @@ async fn answer(
     if !handler.config().permits(client.ip()) {
         return None;
     }
-    // The header of a FORMERR reply: the ID, the opcode and RD of the query.
-    let mut format_error = vec![0; HEADER];
-    format_error[..2].copy_from_slice(&message[..2]);
-    format_error[2] = 0x80 | (message[2] & 0x79);
-    format_error[3] = 1;
-    let Ok(request) = Request::from_bytes(message, client, protocol) else { return Some(format_error) };
+    // The start of the message makes the FORMERR reply, if the message does not parse.
+    let mut start = [0; FORMERR_START];
+    let size = message.len().min(FORMERR_START);
+    start[..size].copy_from_slice(&message[..size]);
+    let Ok(request) = Request::from_bytes(message, client, protocol) else {
+        return Some(format_error(&start[..size]));
+    };
     let (stream, mut replies) = BufDnsStreamHandle::new(client);
     let response = ResponseHandle::new(client, stream, protocol);
     if limited {
@@ -364,6 +382,70 @@ async fn answer(
         handler.handle_request::<_, TokioTime>(&request, response).await;
     }
     replies.next().await.map(|reply| reply.into_parts().0)
+}
+
+/// The bytes of a message that a FORMERR reply uses: the header, the longest name, the type and the class.
+/// The last part is for the start of the next records, to find an OPT record.
+const FORMERR_START: usize = HEADER + 255 + 4 + 64;
+/// The UDP size in the OPT record of a FORMERR reply.
+const OPT_PAYLOAD: u16 = 1232;
+
+/// The end of the question of a message, if it has one question with a name that is not compressed.
+fn question_end(start: &[u8]) -> Option<usize> {
+    if start.get(4..6)? != [0, 1] {
+        return None;
+    }
+    let mut at = HEADER;
+    loop {
+        let length = usize::from(*start.get(at)?);
+        at += 1 + length;
+        // A compression pointer or a label that is too long has a length above 63.
+        if length > 63 || at > HEADER + 255 {
+            return None;
+        }
+        if length == 0 {
+            break;
+        }
+    }
+    (start.len() >= at + 4).then_some(at + 4)
+}
+
+/// If an OPT record is in the records after the question, as far as `start` shows them.
+fn has_opt(start: &[u8], question_end: usize) -> bool {
+    let mut at = question_end;
+    loop {
+        // An OPT record has the root name. Another name is one that this code does not follow.
+        match start.get(at..at + 3) {
+            Some([0, 0, 41]) => return true,
+            Some([0, ..]) => {}
+            _ => return false,
+        }
+        // The name, the type, the class and the TTL are 9 bytes. Then comes the length of the data.
+        let Some(&[high, low]) = start.get(at + 9..at + 11) else { return false };
+        at += 11 + usize::from(u16::from_be_bytes([high, low]));
+    }
+}
+
+/// The FORMERR reply to a message that does not parse. `start` is the start of the message.
+///
+/// The header has the ID, the opcode and RD of the query. If the question is correct, and the query
+/// has an OPT record (one that is not valid), the reply has the question and an empty OPT record.
+/// A client sees then that the server knows EDNS (RFC 6891 section 7).
+fn format_error(start: &[u8]) -> Vec<u8> {
+    let mut reply = vec![0; HEADER];
+    reply[..2].copy_from_slice(&start[..2]);
+    reply[2] = 0x80 | (start[2] & 0x79);
+    reply[3] = 1;
+    if let Some(end) = question_end(start).filter(|&end| has_opt(start, end)) {
+        reply[5] = 1;
+        reply[11] = 1;
+        reply.extend_from_slice(&start[HEADER..end]);
+        // The root name, the type OPT, the UDP size, and no TTL and no data.
+        reply.extend_from_slice(&[0, 0, 41]);
+        reply.extend_from_slice(&OPT_PAYLOAD.to_be_bytes());
+        reply.extend_from_slice(&[0; 6]);
+    }
+    reply
 }
 
 async fn serve_tcp(
@@ -396,7 +478,7 @@ async fn serve_tcp(
                 if tls {
                     answer_tls(stream, handler, client, &open).await;
                 } else {
-                    answer_tcp(stream, handler, client, &open).await;
+                    answer_tcp(stream, handler, client, &open, Protocol::Tcp).await;
                 }
             };
             tokio::select! {
@@ -416,7 +498,7 @@ async fn answer_tls(stream: TcpStream, handler: Arc<Current>, client: SocketAddr
     let Some(setup) = setup else { return };
     // A client that sends nothing must not hold a connection.
     if let Ok(Ok(mut stream)) = timeout(TCP_TIMEOUT, TlsAcceptor::from(setup).accept(stream)).await {
-        answer_tcp(&mut stream, handler, client, open).await;
+        answer_tcp(&mut stream, handler, client, open, Protocol::Tls).await;
         // Tell the client that the end is not an attack.
         let _closed = timeout(TCP_TIMEOUT, stream.shutdown()).await;
     }
@@ -425,7 +507,7 @@ async fn answer_tls(stream: TcpStream, handler: Arc<Current>, client: SocketAddr
 /// Answer the queries of one connection until it is idle or closed.
 ///
 /// A slow query does not delay the others (RFC 7766), so the replies can change their order.
-async fn answer_tcp<S>(stream: S, handler: Arc<Current>, client: SocketAddr, place: &Open)
+async fn answer_tcp<S>(stream: S, handler: Arc<Current>, client: SocketAddr, place: &Open, protocol: Protocol)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -442,7 +524,7 @@ where
                         place.set_busy(true);
                     }
                     let handler = Arc::clone(&handler);
-                    queries.spawn(async move { answer(&handler, message, client, Protocol::Tcp, false).await });
+                    queries.spawn(async move { answer(&handler, message, client, protocol, false).await });
                     next.set(read_message(reader));
                 }
                 // No more queries. The ones in work still get their replies.
@@ -474,18 +556,62 @@ where
 
 /// Read one message with its length. `None` after an error, a close or the idle time.
 async fn read_message<R: AsyncRead + Unpin>(mut reader: R) -> (R, Option<Vec<u8>>) {
+    // The idle time is for the wait for a new message. The rest of it must come soon.
     let read = async {
-        let mut message = vec![0; usize::from(reader.read_u16().await?)];
-        reader.read_exact(&mut message).await?;
+        let length = timeout(tcp_idle(), reader.read_u16()).await??;
+        let mut message = vec![0; usize::from(length)];
+        timeout(TCP_TIMEOUT, reader.read_exact(&mut message)).await??;
         io::Result::Ok(message)
     };
-    let message = timeout(TCP_TIMEOUT, read).await.ok().and_then(Result::ok);
+    let message = read.await.ok();
     (reader, message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A query with a question for `a.example`, with `extra` records at the end.
+    fn query(extra: u16, tail: &[u8]) -> Vec<u8> {
+        let mut message = vec![0x12, 0x34, 0x01, 0x20, 0, 1, 0, 0, 0, 0, 0, 0];
+        message[10..12].copy_from_slice(&extra.to_be_bytes());
+        message.extend_from_slice(b"\x01a\x07example\x00\x00\x01\x00\x01");
+        message.extend_from_slice(tail);
+        message
+    }
+
+    #[test]
+    fn a_format_error_for_a_wrong_opt_record_has_an_opt_record() {
+        // Two OPT records.
+        let opt = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0];
+        let message = query(2, &[opt, opt].concat());
+        let reply = format_error(&message);
+        let mut expected = vec![0x12, 0x34, 0x81, 1, 0, 1, 0, 0, 0, 0, 0, 1];
+        expected.extend_from_slice(b"\x01a\x07example\x00\x00\x01\x00\x01");
+        expected.extend_from_slice(&opt);
+        assert_eq!(reply, expected);
+    }
+
+    #[test]
+    fn a_format_error_has_no_opt_record_if_the_query_had_none() {
+        // One additional record of type A, with the root name.
+        let record = [0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1];
+        let reply = format_error(&query(1, &record));
+        assert_eq!(reply.len(), HEADER);
+        assert_eq!(reply[11], 0);
+    }
+
+    #[test]
+    fn a_format_error_has_only_a_header_without_a_correct_question() {
+        let header = [0x12, 0x34, 0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        // No more records, no question, a name that is cut off, a compressed name.
+        let cut = &query(1, &[])[..16];
+        let mut pointer = query(1, &[]);
+        pointer[12] = 0xC0;
+        for message in [query(0, &[]), query(1, &[])[..HEADER].to_vec(), cut.to_vec(), pointer] {
+            assert_eq!(format_error(&message), header, "{message:?}");
+        }
+    }
 
     #[test]
     fn a_port_that_only_listen_finds_in_use_is_tried_again() {

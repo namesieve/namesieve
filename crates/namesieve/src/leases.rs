@@ -363,3 +363,20 @@ impl Api {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wildcard_keeps_a_name_that_a_record_below_it_stops() {
+        // A guest device must not take the name of a service behind a wildcard.
+        let text = "[groups.default]\n[dns]\nlocal_domain = 'home.example'\n\
+            [[records]]\nname = '*.home.example'\nip = '192.0.2.1'\n\
+            [[records]]\nname = '_https._tcp.grafana.home.example'\ntxt = 'x'\n";
+        let config = Config::parse(text).unwrap();
+        let guest: IpAddr = "192.0.2.77".parse().unwrap();
+        let records = PiholeRecords::default();
+        assert!(is_kept(&config, &records, "grafana.home.example", Some(guest)));
+    }
+}

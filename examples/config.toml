@@ -17,16 +17,23 @@ allow_clients = ["127.0.0.0/8", "::1", "192.0.2.0/24", "fd00::/8", "fe80::/10", 
 udp_replies_per_second = 200
 # Unknown names in this domain do not go upstream. Short records get this domain.
 local_domain = "home.example"
+# Seconds that an idle TCP or DoT connection stays open (1 to 3600). A restart applies a change.
+tcp_idle_seconds = 10
 # Answers in the cache. 0 disables it.
 cache_size = 10000
 # Seconds that an expired answer stays in use while a new one comes. 0 disables it.
 serve_stale_seconds = 3600
 # Validate the answers with DNSSEC.
 dnssec = true
+# Domains that are not validated, with all names below them (RFC 7646). An entry is a domain, or a table
+# with an end time (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`, UTC). After the end time, the names are validated.
+# negative_trust_anchors = ["private.example", { domain = "broken.example", until = "2027-02-01" }]
 # Block an answer with a private address for a public name (DNS rebinding).
 rebind_protection = true
 # Domains that can have private addresses, with all names below them. For example, Plex needs "plex.direct".
 rebind_allow = ["lan.example.com"]
+# Private reverse zones that go to the upstream, for example the zone of the own network.
+# private_reverse_upstream = ["10.in-addr.arpa"]
 
 # The last good copy of each list that has a url.
 # Prometheus metrics at /metrics. There is no password.
@@ -81,6 +88,9 @@ networks = ["192.0.2.0/24", "198.51.100.0/24"]    # PTR queries for these addres
 mozilla_canary = true
 icloud_private_relay = true
 designated_resolver = false
+test_domain = true               # false: `test` names go to the upstream, not NXDOMAIN (RFC 6761)
+home_arpa = true                 # `home.arpa` stays at home (RFC 8375)
+private_reverse = true           # private reverse zones answer all types (RFC 6303)
 
 [groups.default]
 # A group with `lights_out = true` gets only the names that its allow rules and lists permit.
@@ -121,6 +131,7 @@ ip = "192.0.2.10"
 name = "files.home.example"
 cname = "nas.home.example"              # or txt = "...", or srv = { port = 445, target = "..." }
 # mx = "10 mail.home.example."          # also caa, https, svcb, tlsa, sshfp
+# A null MX record, mx = "0 .", must be the only MX record of its name.
 
 [[records]]
 name = "*.apps.example"                 # all names below apps.example

@@ -8,6 +8,7 @@ RECORDS = {
     ("www.example.test", "A"): ["192.0.2.80"],
     ("printer.home.example", "A"): ["192.0.2.90"],
     ("tablet", "A"): ["192.0.2.91"],
+    ("x\\.home.example", "A"): ["192.0.2.92"],
 }
 
 
@@ -86,6 +87,18 @@ class TestLocal(E2ETestCase):
         self.when_query("printer.home.example")
         self.then_code_is("NXDOMAIN")
         self.then_upstream_count("printer.home.example", "A", 0)
+
+    def test_dot_inside_a_label(self) -> None:
+        """Send a name with a dot inside a label to the upstream.
+
+        Given a local domain
+        When a client asks for a name with a dot inside a label
+        Then the name is not in the local domain
+        And the upstream answers it
+        """
+        self.serve()
+        self.when_query("x\\.home.example")
+        self.then_answers_are("192.0.2.92")
 
     def test_plain_name(self) -> None:
         """Keep a name without a dot at home.

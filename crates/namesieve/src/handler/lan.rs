@@ -69,25 +69,20 @@ pub(super) enum Target {
 }
 
 impl Handler {
-    /// If a PTR query is for a network of a forward.
-    pub(super) fn is_lan_pointer(&self, name: &str) -> bool {
-        let found = domain::reverse_address(name).and_then(|ip| self.config.forward_for_address(ip));
-        found.is_some()
-    }
-
     /// The DHCP server for a query, if the config has one. `name` is normalized.
     pub(super) fn lan_target(&self, query: &Query, name: &str, leases: &LeaseMap) -> Option<Target> {
         if self.lan.is_empty() {
             return None;
         }
         let kind = query.query_type();
-        if kind == RecordType::PTR
-            && let Some(index) =
-                domain::reverse_address(name).and_then(|ip| self.config.forward_for_address(ip))
+        // Each type: a private address must not go to the public upstream.
+        if let Some(index) = domain::reverse_address(name).and_then(|ip| self.config.forward_for_address(ip))
         {
             // The name of this address is not the lease of a device that the rules ignore.
             let ip = domain::reverse_address(name);
-            if ip.is_some_and(|ip| leases.ignored().iter().any(|(_, other)| *other == ip)) {
+            if kind == RecordType::PTR
+                && ip.is_some_and(|ip| leases.ignored().iter().any(|(_, other)| *other == ip))
+            {
                 return Some(Target::Kept { exists: false });
             }
             return Some(Target::Server(index, query.name().clone()));

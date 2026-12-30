@@ -1,6 +1,7 @@
 //! The local DNS records of Pi-hole: `dns.hosts` and `dns.cnameRecords`.
 
 use crate::domain;
+use crate::lease::is_special;
 use crate::records::LocalRecords;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
@@ -59,12 +60,13 @@ impl PiholeRecords {
             _ => name,
         };
         let is_permitted = |name: &str| {
-            let within = |domain: &str| {
-                name.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-            };
+            let within = |domain: &str| domain::is_within(name, domain);
             !name.contains('.') || local_domain.is_some_and(within) || domains.iter().any(|d| within(d))
         };
-        let own = |text: &str| domain::normalize(text).ok().filter(|name| is_permitted(name));
+        // Programs look for these names by themselves. Only a record of the config can have them.
+        let is_special = |name: &str| is_special(name.split('.').next().unwrap_or_default());
+        let own =
+            |text: &str| domain::normalize(text).ok().filter(|name| is_permitted(name) && !is_special(name));
         for line in &entries.hosts {
             let mut words = line.split('#').next().unwrap_or_default().split_whitespace();
             let Some(first) = words.next() else { continue };
@@ -137,7 +139,7 @@ impl PiholeRecords {
 
     /// If a record is below `name`.
     pub fn has_below(&self, name: &str) -> bool {
-        self.exact.keys().any(|owner| owner.strip_suffix(name).is_some_and(|rest| rest.ends_with('.')))
+        self.exact.keys().any(|owner| owner != name && domain::is_within(owner, name))
     }
 
     /// The name of an address. `name` is a reverse name.
@@ -207,6 +209,27 @@ mod tests {
         assert!(found.ignored().iter().all(|text| !text.contains('\u{1b}')));
         // A name without a dot must not become a permitted name of another domain.
         assert!(found.iter().all(|(name, _)| name == "good" || name == "good.home.example"));
+    }
+
+    #[test]
+    fn ignores_the_names_that_programs_look_for() {
+        let found = records(
+            &["192.0.2.66 wpad", "192.0.2.66 WPAD.home.example", "192.0.2.66 isatap", "192.0.2.1 nas"],
+            &["isatap,nas", "wpad.home.example,nas", "www,nas"],
+        );
+        for name in ["wpad", "wpad.home.example", "isatap", "isatap.home.example"] {
+            assert_eq!(found.get(name), None, "{name}");
+        }
+        assert_eq!(addresses(&found, "nas"), ["192.0.2.1"]);
+        assert_eq!(found.get("www").and_then(|r| r.cname.as_deref()), Some("nas.home.example"));
+        assert_eq!(found.ignored().len(), 5);
+    }
+
+    #[test]
+    fn an_escaped_dot_is_not_below_a_name() {
+        let found = records(&["192.0.2.1 a.lab.example"], &[]);
+        assert!(found.has_below("lab.example"));
+        assert!(!found.has_below("x\\.lab.example") && !found.has_below("b\\.a.lab.example"));
     }
 
     #[test]

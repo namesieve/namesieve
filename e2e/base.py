@@ -67,6 +67,15 @@ class E2ETestCase:
 
     def given_config(self, text: str = DEFAULT_CONFIG) -> None:
         """Write config.toml and the default lists that do not exist."""
+        # Most scenarios use names in the test domain with a stub upstream.
+        if not self.test_domain_local and "test_domain" not in text:
+            if "[special_domains]" in text:
+                text = text.replace(
+                    "[special_domains]",
+                    "[special_domains]\ntest_domain = false",
+                )
+            else:
+                text += "\n[special_domains]\ntest_domain = false\n"
         for name, content in DEFAULT_LISTS.items():
             if not (self.workdir / name).exists():
                 self.given_file(name, content)
@@ -116,6 +125,8 @@ class E2ETestCase:
         """Start a DHCP server that answers names."""
         self.dhcp = StubUpstream(records or {}, tcp=tcp)
 
+    test_domain_local = False
+
     def when_serving(self, config: str, listeners: int = 1) -> None:
         """Start the server and wait until it listens."""
         self.given_config(config)
@@ -164,6 +175,7 @@ class E2ETestCase:
         do: bool = False,
         ad: bool = False,
         cd: bool = False,
+        rd: bool = True,
     ) -> None:
         """Send a query to the server."""
         query = dns.message.make_query(
@@ -171,6 +183,7 @@ class E2ETestCase:
         )
         query.flags |= dns.flags.AD if ad else 0
         query.flags |= dns.flags.CD if cd else 0
+        query.flags &= ~(0 if rd else dns.flags.RD)
         send = dns.query.tcp if tcp else dns.query.udp
         self.reply = send(
             query,

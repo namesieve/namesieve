@@ -2,6 +2,23 @@
 
 `build_docs.py` writes this file from the test docstrings. Do not edit it.
 
+## TestBench
+
+The script installs only code that it has checked.
+
+### Run the Pi-hole installer only from a pinned commit.
+
+- Given the script of the bench with a hash of a commit
+- When the step checks out another commit
+- Then the step fails
+- And the installer does not run
+
+### Run the Pi-hole installer when the commit is the pinned one.
+
+- Given the script of the bench
+- When the step checks out the pinned commit
+- Then the installer runs
+
 ## TestBuildDocs
 
 build_docs.py writes the scenarios of the test files.
@@ -191,6 +208,18 @@ The server checks the CNAME targets of an answer.
 - When the user gives a password file
 - Then the command reads the Pi-hole
 
+### Warn when the password goes over http.
+
+- Given a Pi-hole with an http URL that needs a password
+- When the user gives a password file
+- Then a warning says that the password goes as clear text
+
+### Do not warn without a password.
+
+- Given a Pi-hole with an http URL that needs no password
+- When the user compares with no password file
+- Then there is no warning
+
 ### Stop if Pi-hole does not answer.
 
 - Given a Pi-hole that replies with an error
@@ -319,7 +348,7 @@ The server validates the answers of the upstream.
 
 - Given an upstream with an unsigned private reverse zone
 - When a client asks for the SOA record of the zone
-- Then the reply is NXDOMAIN and not SERVFAIL
+- Then the server answers it and the reply is not SERVFAIL
 
 ### Do not validate the names of a negative trust anchor.
 
@@ -328,11 +357,75 @@ The server validates the answers of the upstream.
 - Then the reply is from the upstream, without the AD flag
 - And other names are still validated
 
+### Validate the names again when a negative trust anchor ends.
+
+- Given an anchor with an end time that is in the future or past
+- When a client asks for the name, which does not validate
+- Then the reply is SERVFAIL only after the end time
+
 ### Ask the upstream for the keys of a zone only one time.
 
 - Given a signed zone
 - When clients ask for different names of the zone
 - Then the server asks one time for its key and for each delegation
+
+### Set CD on all queries to the upstream.
+
+- Given a signed zone and a zone below it
+- When a client asks for a name without the CD flag
+- Then each query to the upstream has the CD flag
+
+### Check the DNSKEY set only below a secure delegation.
+
+- Given a zone with a DNSKEY set that has no good signature
+- When a client asks for a name in it
+- Then the reply is SERVFAIL if the zone has a DS record
+- And without a DS record it is the address without the AD flag
+
+### Do not use a SHA-1 digest next to a stronger one.
+
+- Given a zone with a right SHA-1 digest in its DS set
+- When the set also has a wrong, a right or no SHA-256 digest
+- Then the reply is SERVFAIL only for the wrong one
+- And a TTL of 0 does not change this
+
+### Treat a zone with RSASHA1 as not signed.
+
+- Given a zone with RSASHA1 and good or expired signatures
+- And a zone with a good algorithm below it
+- When a client asks for a name in each zone
+- Then the replies have the address and no AD flag
+
+### Do not accept a false DS set for RSASHA1.
+
+- Given a DS set for RSASHA1 without a signature
+- When a client asks for a name in the zone
+- Then the reply is SERVFAIL
+
+### Use one limit for the iterations of NSEC3.
+
+- Given a zone that proves with NSEC3 that a type does not exist
+- When a client asks for this type
+- Then the reply has the AD flag up to 150 iterations
+- And it is SERVFAIL above this limit
+
+### Limit the CPU time for one query.
+
+- Given 4 zones below each other with 7 false signatures in each set
+- When a client asks for a name in the last zone
+- Then the server uses a small CPU time, and does not stop
+
+### Refuse an answer that needs too many checks.
+
+- Given a zone with 60 false signatures in each set
+- When a client asks for a name in it
+- Then the reply is SERVFAIL and a warning has the reason
+
+### Do not let slow names stop the others.
+
+- Given 40 queries for names that get no reply
+- When a client asks for a name of a signed zone
+- Then the reply comes before the others end
 
 ### Validate a name that comes from a wildcard.
 
@@ -471,6 +564,13 @@ The explain command shows the decision for a domain.
 - Then the result is BLOCKED
 - And the reason shows the list and the entry
 
+### Treat an IPv4-mapped client address as the IPv4 address.
+
+- Given a block list and the group adults for 192.0.2.10
+- When the user explains a name for the mapped form of it
+- Then the group is adults
+- And the result is BLOCKED
+
 ### Show each list that blocks a name.
 
 - Given a name that is in two block lists
@@ -562,6 +662,12 @@ The explain command shows the decision for a domain.
 - When the user explains it
 - Then the reply type is NODATA
 
+### Show that the server answers a reserved name itself.
+
+- Given a default config
+- When the user explains a name in the onion domain
+- Then the output has a local line with the rule
+
 ## TestFileModes
 
 Other local users cannot read the devices of the home.
@@ -596,6 +702,13 @@ The DHCP server answers the LAN names and the private PTR queries.
 - When a client asks for a name that no record has
 - Then the reply has the private address from the DHCP server
 - And the upstream got no query
+
+### Send the name to a DHCP server as it is.
+
+- Given a DHCP server that has only UDP and answers in lower case
+- When a client asks for a name of a forward
+- Then the reply has the address, and the server got one query
+- And the name had no random case
 
 ### Add the local domain to a name without a dot.
 
@@ -924,6 +1037,12 @@ A group in lights out gets only its allowed names.
 - When the server starts
 - Then the switch has priority over the config
 
+### Do not print control characters of the server.
+
+- Given a server that sends control characters in its replies
+- When root runs the lights out command
+- Then the output of the command has no control character
+
 ## TestListNames
 
 The user, the password and the query of a list URL are not shown.
@@ -994,6 +1113,20 @@ The listeners of the serve command.
 - When the client sends two queries on it
 - Then it gets two replies
 
+### Send the idle time to a client that asks for it (RFC 7828).
+
+- Given a server with `tcp_idle_seconds` of 7
+- When a client sends an empty keepalive option over TCP or UDP
+- Then the TCP reply has the option with the time in units of 100 ms
+- And the UDP reply has no option
+- And a TCP reply to a query without the option has none
+
+### Close a connection after the idle time.
+
+- Given a server with `tcp_idle_seconds` of 1
+- When a client sends no query on a TCP connection
+- Then the server closes it
+
 ### Answer the queries of one connection concurrently.
 
 - Given a query that the upstream does not answer
@@ -1020,6 +1153,13 @@ The listeners of the serve command.
 - Given a message with a header and a broken question
 - When the server gets it
 - Then the reply is FORMERR
+
+### Send an OPT record with a FORMERR reply for a wrong OPT record.
+
+- Given a query with a correct question and two OPT records
+- When the server gets it
+- Then the reply is FORMERR
+- And the reply has the question and an empty OPT record
 
 ### Ignore a reply.
 
@@ -1116,6 +1256,13 @@ Local records and local names.
 - When a client asks for a name of it without a record
 - Then the reply is NXDOMAIN
 - And the upstream gets no query
+
+### Send a name with a dot inside a label to the upstream.
+
+- Given a local domain
+- When a client asks for a name with a dot inside a label
+- Then the name is not in the local domain
+- And the upstream answers it
 
 ### Keep a name without a dot at home.
 
@@ -1256,6 +1403,14 @@ Two instances have the same switches and see their differences.
 - When it starts
 - Then it answers DNS queries
 - And the metrics show that the peer is down
+
+### Answer the updater of the peer host and take nothing from it.
+
+- Given one instance
+- When a client with the key of the peer sends a probe with a switch
+- Then it gets the state of the instance
+- And the instance does not take the switch
+- And a normal message with the same switch is taken
 
 ## TestPiholeRecords
 
@@ -1644,7 +1799,7 @@ The serve command answers DNS queries.
 
 - Given an answer in the cache that has expired
 - When a client asks for the name again
-- Then the reply is the old address with a TTL of 0
+- Then the reply is the old address with a TTL of 30
 - And a later reply has the new address
 
 ### Do not let the client wait for the upstream.
@@ -1660,6 +1815,179 @@ The serve command answers DNS queries.
 - When a client asks for the name again
 - Then the reply has the new address
 
+## TestStandardNames
+
+The server follows the rules of the RFCs for the names that it makes.
+
+### Give no data, not NXDOMAIN, for a name that has names below it.
+
+- Given records for a name, a service name below it and a wildcard
+- When a client asks for the names above the records
+- Then the reply is NOERROR without data
+- And an unknown name of the domain is NXDOMAIN
+
+### Send a name that the server does not know to the forward.
+
+- Given a local domain that also has a forward to a DHCP server
+- When a client asks for a name that only the DHCP server knows
+- Then the reply has the address of the DHCP server
+- And a name with local records below it gets no data
+
+### Add a short SOA record to a negative reply.
+
+- Given a local name, a blocked name and a private address
+- When a client asks for a type without data or a name that is not there
+- Then the authority has the SOA record with a TTL of 2 seconds
+
+### Stop a wildcard at a name that exists.
+
+- Given a wildcard and a name below its domain with a TXT record
+- When a client asks for the address of that name and a name below it
+- Then the first reply has no data
+- And the second reply is NXDOMAIN
+- And another name below the wildcard has the address
+
+### Answer the reserved names without the upstream.
+
+- Given upstream data for names of reserved domains
+- When a client asks for them
+- Then the replies come from the server
+- And the upstream gets no query
+
+### Give NXDOMAIN for the test domain, unless the switch is off.
+
+- Given an upstream with a name in the test domain
+- When a client asks for it
+- Then the reply is NXDOMAIN and the upstream gets no query
+- And with the switch for the domain off the reply has the address
+
+### Send home.arpa to the upstream when the switch is off.
+
+- Given the switch for home.arpa is off
+- When a client asks for a name below it
+- Then the upstream gets the query
+
+### Let a forward answer a reserved name.
+
+- Given a forward for a domain that is below home.arpa
+- When a client asks for a name in that domain
+- Then the DHCP server answers
+
+### Answer all types in a private reverse zone.
+
+- Given a name below 10.in-addr.arpa that the upstream knows
+- When a client asks for TXT and SOA records
+- Then the server answers and the upstream gets no query
+
+### Send a private reverse zone to the upstream on request.
+
+- Given a switch for one zone and a switch for all zones
+- When a client asks for a TXT record in the zone
+- Then the upstream answers
+
+### Send each type for an address of a forward network to its server.
+
+- Given a forward for a network and a server that has a TXT record
+- When a client asks for the TXT record of an address
+- Then the server of the forward answers
+- And the public upstream gets no query
+
+### Give an HINFO record for ANY.
+
+- Given a local name with an address
+- When a client asks for ANY, with and without DO
+- Then the reply has one HINFO record
+
+### Do not ask the upstream when the client does not want recursion.
+
+- Given a name that is in the cache and a name that is not
+- When a client asks without the RD flag
+- Then the first reply comes from the cache
+- And the second reply is REFUSED and the upstream gets no query
+- And a local name still has its answer
+
+### Refuse the types that only a query can have.
+
+- Given a running server
+- When a client asks for type 128 (NXNAME) or AXFR
+- Then the reply is FORMERR or REFUSED
+- And the upstream gets no query
+
+### Ask the forward before the rule for names with names below them.
+
+- Given a forward that knows app.home.example and a local record below it
+- When a client asks for the address of app.home.example
+- Then the reply has the address from the DHCP server
+
+### Give no data for a name that stops a wildcard, not the upstream.
+
+- Given a wildcard and a TXT record below it, outside the local domain
+- When a client asks for the address of the TXT name
+- Then the reply has no data and the upstream gets no query
+- And a name below the TXT name is NXDOMAIN
+
+### Give no address to the domain of the nested wildcard.
+
+- Given a wildcard for the local domain and one for a name below it
+- When a client asks for the name of the second wildcard
+- Then the reply has no data
+
+### Send the DS query for home.arpa to the upstream.
+
+- Given home.arpa as local domain with a record below it
+- When a client asks for the DS record of home.arpa
+- Then the upstream gets the query
+
+### Give no data for a reserved name that has local names.
+
+- Given records below home.arpa and test, and a TXT record at a name
+- When a client asks for the names above the records
+- Then the reply is NOERROR without data
+
+### Add the SOA record after a local CNAME without data.
+
+- Given a local CNAME to a local name
+- When a client asks for a type that the target has not
+- Then the reply has the CNAME and the SOA record
+
+### Answer the SOA query for the local domain.
+
+- Given an unsigned local domain
+- When a client asks for its SOA record
+- Then the answer section has the record
+
+### Use the cache for the target of a local CNAME without RD.
+
+- Given a local CNAME to a name that is in the cache
+- When a client asks without RD
+- Then the reply has the CNAME and the address
+
+### Stop the wildcard for the target of a local CNAME.
+
+- Given a wildcard, a TXT record below it and CNAMEs to names there
+- When a client asks for the address of the aliases
+- Then the CNAME has no data, or NXDOMAIN below the TXT name
+- And the upstream gets no query
+
+### Keep the names above a forward network at home.
+
+- Given a forward for a network inside 10.in-addr.arpa
+- When a client asks for TXT or SOA records of names above the network
+- Then the server answers and the upstream gets no query
+
+### Give no SOA record for a CNAME or ANY query of an alias.
+
+- Given a local alias
+- When a client asks for CNAME or ANY of it
+- Then the reply has the CNAME record and no authority
+- And a CNAME query for a name without an alias gets an SOA record
+
+### Answer the SOA query for the local domain, also with a forward.
+
+- Given a forward for the local domain
+- When a client asks for the SOA record of the domain
+- Then the answer section has the record
+
 ## TestTls
 
 DNS over TLS on port 853 for clients.
@@ -1670,6 +1998,13 @@ DNS over TLS on port 853 for clients.
 - When a client asks over TLS for a local and a blocked name
 - Then each reply is the same as without TLS
 - And the connection uses TLS 1.3 and the `dot` protocol
+
+### Pad a reply to a client that asks for it (RFC 8467).
+
+- Given a server with a certificate
+- When a client asks over TLS with the padding option
+- Then the size of the reply is a multiple of 468 bytes
+- And a reply to a query without the option has no padding
 
 ### Answer queries that share one TLS connection.
 
@@ -1751,6 +2086,17 @@ A test device gets the policy of its tier.
 - When the device uses the names of a normal day
 - Then each reply follows the policy of its tier
 - And the lights out switch of the tier applies to the device
+
+## TestUnits
+
+The updater has the protections of the server, where it can.
+
+### Give the updater each protection that the server has.
+
+- Given the units of the server and of the updater
+- When we compare their protections
+- Then the updater has each one that the server has
+- And the updater filters system calls and hides other processes
 
 ## TestUpdate
 
@@ -1884,17 +2230,18 @@ A host installs a new release, and goes back if it is not healthy.
 - When the peer stops during the download
 - Then nothing changes
 
+### Take the state of the peer from the peer, not from the server.
+
+- Given the second of two instances, and a peer with a new version
+- And the peer runs it for a short time, but the socket tells a long time
+- When the updater runs
+- Then it waits, and asks the peer with a probe
+
 ### Do not print control characters of the peer.
 
 - Given a peer that sends a version with a control character
 - When the updater runs
 - Then it reports an error without this character
-
-### Do not print control characters of the server.
-
-- Given a server that sends an error with a control character
-- When the updater runs
-- Then it reports the error without this character
 
 ### Show the DNS error of a health check.
 
@@ -1929,6 +2276,105 @@ A host installs a new release, and goes back if it is not healthy.
 - When a monitor reads the metrics
 - Then the page shows the age of the last good run
 - And it shows that a version went back
+
+### Report a wrong key of the peer as an error, not as a wait.
+
+- Given the second of two instances, whose key file is wrong
+- When the updater runs
+- Then it fails with an error that names the key
+- And nothing changes
+
+## TestUpstreamOptions
+
+The server sends the DNS options that the client needs.
+
+### Pass the signatures to a client with the DO flag.
+
+- Given a signed zone and a server with `dns.dnssec` off
+- When a client asks with DO, and then another client without DO
+- Then only the first reply has signatures, and none has AD
+- And a second query with DO does not go to the upstream
+
+### Give the kept signatures to a client that wants no recursion.
+
+- Given a signed zone and a server with `dns.dnssec` off
+- When a client asks without DO, and then with DO but without RD
+- Then the second reply is REFUSED, not an answer without signatures
+- And after a query with DO, the reply without RD has signatures
+
+### Pass the signatures of a DNSKEY query.
+
+- Given a signed zone and a server with `dns.dnssec` off
+- When a client asks for the DNSKEY of the zone with DO
+- Then the reply has the signature
+
+## TestLegacyUpstream
+
+The server asks again without EDNS if the upstream refuses it.
+
+### Ask again without OPT after FORMERR.
+
+- Given an upstream that answers FORMERR to a query with OPT
+- When a client asks for a name
+- Then the client gets the answer
+- And the upstream got two queries, the second one without OPT
+- And the next name costs one query only
+
+### Do not ask twice a server that knows EDNS.
+
+- Given a normal upstream
+- When a client asks for a name
+- Then the upstream got one query
+
+## TestUnrelatedRecords
+
+The server removes the records that do not belong to the query.
+
+### Remove a record of another name.
+
+- Given an upstream that adds an A record of another name
+- When a client asks for a name, and for an alias of it
+- Then the replies have only the records of the chain
+- And a later query for the other name goes to the upstream
+
+## TestCaseOfNames
+
+The server sends names with random case to the upstream.
+
+### Use random case, and give the client its own case.
+
+- Given an upstream that keeps the case of the name
+- When a client asks for a name with the case Www.Example.Test
+- Then the upstream got a name with another case
+- And the reply has the case of the client
+
+### Do not fail for a server that has no TCP.
+
+- Given an upstream that has only UDP and answers in lower case
+- When a client asks for two names
+- Then each reply is the answer, not SERVFAIL
+
+### Do not fail for a server that changes the case.
+
+- Given an upstream that answers with a lower case name
+- When a client asks for a name
+- Then the client gets the answer, not SERVFAIL
+
+## TestEdnsMemory
+
+The memory of a server without EDNS does not hurt a normal server.
+
+### Keep EDNS for a server that knows it.
+
+- Given an upstream that knows EDNS, but answers FORMERR for one name
+- When a client asks for another name, then for that name, then again
+- Then the queries for the other names have an OPT record
+
+### Do not keep an answer without signatures as a signed answer.
+
+- Given an upstream without EDNS
+- When a client with DO asks for a name two times
+- Then the second query goes to the upstream too
 
 ## ZoneSigningCase
 

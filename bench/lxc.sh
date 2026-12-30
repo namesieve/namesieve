@@ -17,6 +17,10 @@ PVE=${PVE:?set PVE=user@host}
 TEMPLATE=${TEMPLATE:-local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst}
 STORAGE=${STORAGE:-local-lvm}
 RATE=${RATE:-25}
+# The installer script runs as root in the container, so pin it by the hash of the commit.
+# The installer then gets the core, web and FTL itself, at the latest release (not pinned).
+PIHOLE_TAG=v6.7
+PIHOLE_COMMIT=f961c0b318cbfdb2e3e628e2f60c35952a915968
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
 step=$1 export_dir=$2 state=$3
@@ -90,25 +94,27 @@ systemctl is-active namesieve
     echo "the unit is correct"
 }
 
+# The step `all` calls this in a `&&` list, where `set -e` is off. So each command ends with `|| return 1`.
 up_pihole() {
-    create pihole
+    create pihole || return 1
     local id
-    id=$(ct_id pihole)
-    in_ct "$id" 'mkdir -p /etc/pihole /etc/dnsmasq.d'
-    put "$id" "$state/pihole.toml" /etc/pihole/pihole.toml
-    put "$id" "$state/gravity.sql" /root/gravity.sql
+    id=$(ct_id pihole) || return 1
+    in_ct "$id" 'mkdir -p /etc/pihole /etc/dnsmasq.d' || return 1
+    put "$id" "$state/pihole.toml" /etc/pihole/pihole.toml || return 1
+    put "$id" "$state/gravity.sql" /root/gravity.sql || return 1
     # Only this file. The other dnsmasq files of a DHCP server start DHCP.
-    put "$id" "$export_dir/etc/dnsmasq.d/99-edns.conf" /etc/dnsmasq.d/99-edns.conf
-    in_ct "$id" 'chmod 644 /etc/pihole/pihole.toml /etc/dnsmasq.d/99-edns.conf
-git clone -q --depth 1 https://github.com/pi-hole/pi-hole.git /opt/pi-hole-src'
-    T=900 in_ct "$id" 'bash "/opt/pi-hole-src/automated install/basic-install.sh" --unattended >/root/install.log 2>&1'
+    put "$id" "$export_dir/etc/dnsmasq.d/99-edns.conf" /etc/dnsmasq.d/99-edns.conf || return 1
+    in_ct "$id" 'chmod 644 /etc/pihole/pihole.toml /etc/dnsmasq.d/99-edns.conf' || return 1
+    in_ct "$id" "git clone -q --depth 1 --branch $PIHOLE_TAG https://github.com/pi-hole/pi-hole.git /opt/pi-hole-src
+[ \"\$(git -C /opt/pi-hole-src rev-parse HEAD)\" = $PIHOLE_COMMIT ]" || return 1
+    T=900 in_ct "$id" 'bash "/opt/pi-hole-src/automated install/basic-install.sh" --unattended >/root/install.log 2>&1' || return 1
     in_ct "$id" '[ "$(pihole-FTL --config dhcp.active)" = false ]
-pihole-FTL sqlite3 /etc/pihole/gravity.db </root/gravity.sql'
-    T=900 in_ct "$id" 'pihole -g >/root/gravity.log 2>&1'
+pihole-FTL sqlite3 /etc/pihole/gravity.db </root/gravity.sql' || return 1
+    T=900 in_ct "$id" 'pihole -g >/root/gravity.log 2>&1' || return 1
     in_ct "$id" 'systemctl restart pihole-FTL; sleep 5
 [ "$(pihole-FTL --config dhcp.active)" = false ]
 if ss -lun | grep -q ":67 "; then echo "DHCP port is open" && exit 1; fi
-pihole -v; pihole-FTL --config dns.upstreams >/dev/null'
+pihole -v; pihole-FTL --config dns.upstreams >/dev/null' || return 1
 }
 
 # Wait until one pass over all names gets an answer for each query.

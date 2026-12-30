@@ -14,7 +14,7 @@ ExecStart=/usr/local/lib/namesieve/good update --config /etc/namesieve/config.to
 TimeoutStartSec=45min
 
 # Root, because it replaces the program and restarts the server.
-# CAP_DAC_OVERRIDE is for the control socket and the credentials, which only the user of the server can open.
+# CAP_DAC_OVERRIDE is for the credentials, which only the user of the server can open.
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
 # The new program tests the config, so it reads the credentials of the server. systemd hides the directory
@@ -35,6 +35,8 @@ ProtectHostname=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
@@ -42,3 +44,6 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# systemctl and the new program need no more than this.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

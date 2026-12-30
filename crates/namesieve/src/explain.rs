@@ -7,6 +7,7 @@ use namesieve_core::domain;
 use namesieve_core::engine::{BlockReply, Engine, QueryType, Reason, RuleId, Verdict};
 use namesieve_core::index::ListMatch;
 use namesieve_core::list::{Entry, ListAction};
+use namesieve_core::zones::{self, Reserved};
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::path::Path;
@@ -77,7 +78,29 @@ pub fn run(name: &str, config: &Path, client: Option<&str>, query_type: Type) ->
     if let Some(forward) = forward(&loaded, &name, query_type != QueryType::Other) {
         let _ = writeln!(output, "forward: {forward}");
     }
+    if let Some(local) = local_rule(&loaded, &name) {
+        let _ = writeln!(output, "local:   {local}");
+    }
     Ok(output)
+}
+
+/// The rule that makes `serve` answer a reserved name or a private reverse name itself.
+///
+/// A forward, a local record or a lease can still have priority.
+fn local_rule(config: &Config, name: &str) -> Option<String> {
+    let switches = config.special_domains();
+    if let Some(zone) = zones::private_reverse_zone(name) {
+        let on = switches.private_reverse && !config.reverse_to_upstream(&zone);
+        return on.then(|| format!("private reverse zone {zone} (RFC 6303): all types answered at home"));
+    }
+    let (text, on) = match Reserved::of(name)? {
+        Reserved::Onion => ("onion (RFC 7686): NXDOMAIN", true),
+        Reserved::Invalid => ("invalid (RFC 6761): NXDOMAIN", true),
+        Reserved::Test => ("test (RFC 6761): NXDOMAIN", switches.test_domain),
+        Reserved::Localhost => ("localhost (RFC 6761): loopback address", true),
+        Reserved::HomeArpa => ("home.arpa (RFC 8375): answered at home", switches.home_arpa),
+    };
+    on.then(|| text.to_owned())
 }
 
 /// The DHCP server for a name, if a forward has one. The rules of the leases can still keep the name.
@@ -92,7 +115,8 @@ fn forward(config: &Config, name: &str, address: bool) -> Option<String> {
 
 fn parse_client(text: &str) -> Result<ClientId, String> {
     if let Ok(ip) = text.parse::<IpAddr>() {
-        return Ok(ClientId { ip: Some(ip), mac: None });
+        // `serve` does the same: an IPv4-mapped address is the IPv4 address.
+        return Ok(ClientId { ip: Some(ip.to_canonical()), mac: None });
     }
     let mac = text.parse().map_err(|_| format!("error: not an IP address or MAC address: {text:?}"))?;
     Ok(ClientId { ip: None, mac: Some(mac) })
@@ -126,4 +150,16 @@ fn list_reasons(config: &Config, kind: &str, found: &[ListMatch]) -> Vec<String>
         format!("{kind} list {} ({entry})", list.name)
     };
     found.iter().map(line).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ipv4_mapped_client_is_the_ipv4_address() {
+        let ip = |text: &str| parse_client(text).unwrap().ip;
+        assert_eq!(ip("::ffff:192.0.2.10"), ip("192.0.2.10"));
+        assert_eq!(ip("2001:db8::1"), Some("2001:db8::1".parse().unwrap()));
+    }
 }

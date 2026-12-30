@@ -117,6 +117,20 @@ class TestForwards(E2ETestCase):
         self.then_dhcp_count("cam.home.example", "A", 1)
         self.then_upstream_got_nothing()
 
+    def test_server_that_changes_the_case(self) -> None:
+        """Send the name to a DHCP server as it is.
+
+        Given a DHCP server that has only UDP and answers in lower case
+        When a client asks for a name of a forward
+        Then the reply has the address, and the server got one query
+        And the name had no random case
+        """
+        self.serve()
+        self.dhcp.fold = True
+        self.when_query("cam.home.example")
+        self.then_answers_are("10.0.0.50")
+        assert self.dhcp.raw_names == ["cam.home.example"]
+
     def test_plain_name(self) -> None:
         """Add the local domain to a name without a dot.
 

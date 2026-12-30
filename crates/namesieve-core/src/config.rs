@@ -6,6 +6,7 @@ use crate::client::{ClientTable, MacAddr};
 use crate::domain;
 use crate::list::ListAction;
 use crate::records::{LocalRecords, RawRecord, RecordTable};
+use crate::zones;
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -108,11 +109,24 @@ pub struct SpecialDomains {
     pub icloud_private_relay: bool,
     /// `resolver.arpa`
     pub designated_resolver: bool,
+    /// `test` and the names below it get NXDOMAIN (RFC 6761). Off: they go to the upstream.
+    pub test_domain: bool,
+    /// `home.arpa` and the names below it stay at home (RFC 8375).
+    pub home_arpa: bool,
+    /// The private reverse zones (RFC 6303) answer all types. Off: they go to the upstream.
+    pub private_reverse: bool,
 }
 
 impl Default for SpecialDomains {
     fn default() -> Self {
-        SpecialDomains { mozilla_canary: true, icloud_private_relay: true, designated_resolver: true }
+        SpecialDomains {
+            mozilla_canary: true,
+            icloud_private_relay: true,
+            designated_resolver: true,
+            test_domain: true,
+            home_arpa: true,
+            private_reverse: true,
+        }
     }
 }
 
@@ -122,6 +136,9 @@ const DEFAULT_CACHE_SIZE: usize = 10_000;
 const DEFAULT_SERVE_STALE_SECONDS: u32 = 3600;
 const MAX_SERVE_STALE_SECONDS: u32 = 86_400;
 const DEFAULT_TCP_CONNECTIONS: usize = 150;
+/// Seconds that an idle TCP connection stays open, and the limit (RFC 7828 counts the time in 100 ms units).
+const DEFAULT_TCP_IDLE_SECONDS: u32 = 10;
+const MAX_TCP_IDLE_SECONDS: u32 = 3600;
 /// Pi-hole permits 1000 queries of one client in 60 seconds.
 const DEFAULT_UDP_REPLIES: u32 = 200;
 /// Loopback, private and link-local addresses. The internet cannot be a client.
@@ -284,15 +301,17 @@ pub struct Config {
     cache_size: usize,
     serve_stale: Duration,
     tcp_connections: usize,
+    tcp_idle: Duration,
     allow_clients: Vec<IpNet>,
     udp_replies: u32,
     metrics_listen: Option<SocketAddr>,
     query_log: bool,
     dnssec: bool,
     trust_anchor: Option<PathBuf>,
-    negative_trust_anchors: Vec<String>,
+    negative_trust_anchors: Vec<(String, Option<u64>)>,
     rebind_protection: bool,
     rebind_allow: Vec<String>,
+    private_reverse_upstream: Vec<String>,
     forwards: Vec<Forward>,
     records: RecordTable,
     leases: Option<Leases>,
@@ -334,14 +353,22 @@ impl Config {
             found
         };
         let dns = raw.dns.as_ref();
-        let anchors = dns.map(|dns| &dns.negative_trust_anchors);
-        let negative_trust_anchors = domains("negative_trust_anchors", anchors, &mut errors);
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        let list = dns.map_or(&[][..], |dns| &dns.negative_trust_anchors);
+        let negative_trust_anchors = crate::anchor::check(list, now, &mut errors, &mut warnings);
         let rebind_allow = domains("rebind_allow", dns.map(|dns| &dns.rebind_allow), &mut errors);
+        let private_reverse_upstream = check_reverse_upstream(dns, &mut errors);
         let rebind_protection = dns.and_then(|dns| dns.rebind_protection).unwrap_or(true);
         let tcp_connections = raw.dns.as_ref().and_then(|dns| dns.tcp_connections);
         let tcp_connections = tcp_connections.unwrap_or(DEFAULT_TCP_CONNECTIONS);
         if tcp_connections == 0 {
             errors.push("dns.tcp_connections must be 1 or more".into());
+        }
+        let tcp_idle =
+            raw.dns.as_ref().and_then(|dns| dns.tcp_idle_seconds).unwrap_or(DEFAULT_TCP_IDLE_SECONDS);
+        if !(1..=MAX_TCP_IDLE_SECONDS).contains(&tcp_idle) {
+            errors.push(format!("dns.tcp_idle_seconds must be between 1 and {MAX_TCP_IDLE_SECONDS}"));
         }
         let allow_clients = raw.dns.as_ref().and_then(|dns| dns.allow_clients.clone());
         let allow_clients = check_allow_clients(allow_clients, &mut errors, &mut warnings);
@@ -485,7 +512,7 @@ impl Config {
         }
 
         if leases.as_ref().is_some_and(|l| l.password_file.is_some() && l.url.starts_with("http://")) {
-            warnings.push("leases.url: the password goes as clear text: use https and leases.ca_file".into());
+            warnings.push(clear_password_warning("leases.url"));
         }
         if !errors.is_empty() {
             return Err(ConfigError::Invalid(errors));
@@ -505,6 +532,7 @@ impl Config {
             cache_size,
             serve_stale: Duration::from_secs(serve_stale.into()),
             tcp_connections,
+            tcp_idle: Duration::from_secs(tcp_idle.into()),
             allow_clients,
             udp_replies,
             metrics_listen,
@@ -514,6 +542,7 @@ impl Config {
             negative_trust_anchors,
             rebind_protection,
             rebind_allow,
+            private_reverse_upstream,
             forwards,
             records,
             leases,
@@ -621,18 +650,13 @@ impl Config {
     }
 
     /// Domains that are not validated, with all names below them (RFC 7646).
-    pub fn negative_trust_anchors(&self) -> &[String] {
+    pub fn negative_trust_anchors(&self) -> &[(String, Option<u64>)] {
         &self.negative_trust_anchors
     }
 
     /// If the answer of an upstream for `name` can have a private address. `name` is normalized.
     pub fn permits_private(&self, name: &str) -> bool {
-        let within = |domain: &String| {
-            // One label with a dot in it is not two labels.
-            let above = |rest: &str| rest.ends_with('.') && !rest.ends_with("\\.");
-            name.strip_suffix(domain.as_str()).is_some_and(|rest| rest.is_empty() || above(rest))
-        };
-        !self.rebind_protection || self.rebind_allow.iter().any(within)
+        !self.rebind_protection || self.rebind_allow.iter().any(|domain| domain::is_within(name, domain))
     }
 
     /// The local records of a name. `name` is normalized.
@@ -645,6 +669,11 @@ impl Config {
         self.records.wildcard(name)
     }
 
+    /// If a name between the nearest wildcard and `name` exists (RFC 4592). See `RecordTable`.
+    pub fn wildcard_stop(&self, name: &str, other: &dyn Fn(&str) -> bool) -> Option<bool> {
+        self.records.wildcard_stop(name, other)
+    }
+
     /// The name of the PTR record of a local address. `name` is a reverse name.
     pub fn local_pointer(&self, name: &str) -> Option<&str> {
         self.records.pointer(name)
@@ -654,10 +683,13 @@ impl Config {
     pub fn stays_home(&self, name: &str, address_query: bool) -> bool {
         // The same as `dns.domainNeeded` of Pi-hole. The root has an empty name.
         let plain = address_query && !name.is_empty() && !name.contains('.');
-        let local = self.local_domain.as_deref().is_some_and(|domain| {
-            name.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        });
+        let local = self.local_domain.as_deref().is_some_and(|domain| domain::is_within(name, domain));
         plain || local
+    }
+
+    /// If a private reverse zone goes to the upstream (`dns.private_reverse_upstream`).
+    pub fn reverse_to_upstream(&self, zone: &str) -> bool {
+        self.private_reverse_upstream.iter().any(|z| z == zone)
     }
 
     /// The DHCP servers that answer the LAN.
@@ -667,9 +699,7 @@ impl Config {
 
     /// The forward for a name. The longest domain wins. `name` is normalized.
     pub fn forward_for_name(&self, name: &str) -> Option<usize> {
-        let within = |domain: &str| {
-            name.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        };
+        let within = |domain: &str| domain::is_within(name, domain);
         let found = self.forwards.iter().enumerate();
         let found = found.flat_map(|(index, f)| f.domains.iter().map(move |d| (d, index)));
         found
@@ -696,6 +726,11 @@ impl Config {
     /// If each query goes to the log.
     pub fn query_log(&self) -> bool {
         self.query_log
+    }
+
+    /// Time that an idle TCP or DoT connection stays open.
+    pub fn tcp_idle(&self) -> Duration {
+        self.tcp_idle
     }
 
     /// Most TCP connections at one time.
@@ -821,6 +856,11 @@ fn number_same_names(lists: &mut [ListConfig]) {
     }
 }
 
+/// The warning for a password that goes to an `http` URL. `source` names the URL.
+pub fn clear_password_warning(source: &str) -> String {
+    format!("{source}: the password goes as clear text: use https and leases.ca_file")
+}
+
 fn is_http(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -881,6 +921,21 @@ fn check_allow_clients(
         }
     }
     networks
+}
+
+/// The zones of `dns.private_reverse_upstream`. Each one is a private reverse zone.
+fn check_reverse_upstream(dns: Option<&RawDns>, errors: &mut Vec<String>) -> Vec<String> {
+    let mut found = Vec::new();
+    for zone in dns.into_iter().flat_map(|dns| &dns.private_reverse_upstream) {
+        match domain::normalize(zone) {
+            Ok(name) if zones::private_reverse_zone(&name).as_deref() == Some(&name) => found.push(name),
+            Ok(_) => {
+                errors.push(format!("dns.private_reverse_upstream: {zone:?} is not a private reverse zone"))
+            }
+            Err(e) => errors.push(format!("dns.private_reverse_upstream: {e}")),
+        }
+    }
+    found
 }
 
 fn check_tls(dns: &RawDns, errors: &mut Vec<String>) -> Option<Tls> {
@@ -1001,9 +1056,7 @@ fn check_forwards(
                     error(format!("domain {name} is a double entry"))
                 }
                 Ok(name) => {
-                    let within = |name: &str, zone: &str| {
-                        name.strip_suffix(zone).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-                    };
+                    let within = domain::is_within;
                     let overlap = local_domain.is_some_and(|zone| within(&name, zone) || within(zone, &name));
                     if overlap && signed {
                         error(format!(
@@ -1135,7 +1188,15 @@ fn shared_text(text: &str) -> String {
         table.remove(section);
     }
     if let Some(toml::Value::Table(dns)) = table.get_mut("dns") {
-        for key in ["listen", "tls_listen", "tls_certificate", "tls_key", "cache_size", "tcp_connections"] {
+        for key in [
+            "listen",
+            "tls_listen",
+            "tls_certificate",
+            "tls_key",
+            "cache_size",
+            "tcp_connections",
+            "tcp_idle_seconds",
+        ] {
             dns.remove(key);
         }
     }
@@ -1258,16 +1319,19 @@ struct RawDns {
     cache_size: Option<usize>,
     serve_stale_seconds: Option<u32>,
     tcp_connections: Option<usize>,
+    tcp_idle_seconds: Option<u32>,
     allow_clients: Option<Vec<String>>,
     udp_replies_per_second: Option<u32>,
     #[serde(default)]
     dnssec: bool,
     trust_anchor: Option<PathBuf>,
     #[serde(default)]
-    negative_trust_anchors: Vec<String>,
+    negative_trust_anchors: Vec<crate::anchor::RawAnchor>,
     rebind_protection: Option<bool>,
     #[serde(default)]
     rebind_allow: Vec<String>,
+    #[serde(default)]
+    private_reverse_upstream: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1441,6 +1505,7 @@ mod tests {
         assert_eq!(config.forward_for_name("home.example"), Some(0));
         assert_eq!(config.forward_for_name("a.lab.home.example"), Some(1));
         assert_eq!(config.forward_for_name("xhome.example"), None);
+        assert_eq!(config.forward_for_name("x\\.home.example"), None);
         let address = |text: &str| config.forward_for_address(text.parse().unwrap());
         assert_eq!((address("192.0.2.5"), address("192.0.2.200")), (Some(0), Some(1)));
         assert_eq!((address("198.51.100.70"), address("198.51.100.10")), (Some(0), None));
@@ -1676,6 +1741,14 @@ mod tests {
     }
 
     #[test]
+    fn tcp_idle_time_has_limits() {
+        let text = |n| format!("[groups.default]\n[dns]\ntcp_idle_seconds = {n}");
+        assert_eq!(Config::parse(&text(3600)).unwrap().tcp_idle().as_secs(), 3600);
+        assert!(Config::parse(&text(0)).is_err() && Config::parse(&text(3601)).is_err());
+        assert_eq!(Config::parse("[groups.default]").unwrap().tcp_idle().as_secs(), 10);
+    }
+
+    #[test]
     fn serve_stale_has_a_limit() {
         let text = |n| format!("[groups.default]\n[dns]\nserve_stale_seconds = {n}");
         assert!(Config::parse(&text(86_400)).is_ok());
@@ -1713,6 +1786,39 @@ mod tests {
         assert!(config("rebind_protection = false").permits_private("example"));
         assert!(!config("").permits_private("example"));
         assert_error("[dns]\nrebind_allow = [\"a b\"]", "dns.rebind_allow");
+    }
+
+    #[test]
+    fn an_escaped_dot_does_not_use_a_wildcard_record() {
+        let config = Config::parse(
+            "[groups.default]\n[[records]]\nname = \"*.a.example\"\nip = \"192.0.2.1\"\n\
+             [[records]]\nname = \"b.c.example\"\nip = \"192.0.2.2\"\n",
+        )
+        .unwrap();
+        assert!(config.wildcard_records("x.a.example").is_some());
+        assert!(config.wildcard_records("x\\.a.example").is_none());
+        assert!(config.records.has_below("c.example"));
+        assert!(!config.records.has_below("c\\.example"));
+        assert!(!config.records.has_below("example\\.b.c.example"));
+    }
+
+    #[test]
+    fn the_mandatory_keys_are_compared_as_numbers() {
+        let parse = |value: &str| {
+            Config::parse(&format!(
+                "[groups.default]\n[[records]]\nname = \"a.example\"\nhttps = \"{value}\"\n"
+            ))
+        };
+        assert!(parse("1 . mandatory=key1 alpn=h2").is_ok());
+        assert!(parse("1 . mandatory=alpn,key1 alpn=h2").is_err());
+        assert!(parse("1 . mandatory=key0").is_err());
+    }
+
+    #[test]
+    fn a_dot_inside_a_label_is_not_in_the_local_domain() {
+        let config = Config::parse("[groups.default]\n[dns]\nlocal_domain = \"home.example\"").unwrap();
+        assert!(config.stays_home("a.home.example", true));
+        assert!(!config.stays_home("x\\.home.example", true));
     }
 
     #[test]
@@ -1755,6 +1861,40 @@ mod tests {
         assert_eq!(config.local_records("_smb._tcp.home.example").unwrap().srv[0].target, "nas.home.example");
         assert!(config.wildcard_records("x.apps").is_some());
         assert!(config.wildcard_records("x.apps.home.example").is_some());
+    }
+
+    #[test]
+    fn the_mandatory_list_of_a_service_record_is_checked() {
+        let record = |value: &str| format!("[[records]]\nname = \"a.example\"\nhttps = \"{value}\"\n");
+        let parse = |value: &str| Config::parse(&format!("[groups.default]\n{}", record(value)));
+        // The keys have the order of the wire form.
+        let config = parse("1 . mandatory=port,alpn port=1 alpn=h2").unwrap();
+        let text = format!("{:?}", config.local_records("a.example").unwrap().data);
+        assert!(text.contains("Mandatory(Mandatory([Alpn, Port]))"), "{text}");
+        for (value, error) in [
+            ("1 . mandatory=mandatory", "`mandatory` is in its own list"),
+            ("1 . mandatory=alpn port=1", "has no `alpn`"),
+            ("1 . mandatory=port,port port=1", "two times"),
+        ] {
+            let text = parse(value).unwrap_err().to_string();
+            assert!(text.contains(error), "{error} is not in: {text}");
+        }
+    }
+
+    #[test]
+    fn a_null_mx_record_is_the_only_mx_record() {
+        let mx = |values: &[&str]| {
+            let records: String =
+                values.iter().map(|v| format!("[[records]]\nname = \"a.example\"\nmx = \"{v}\"\n")).collect();
+            Config::parse(&format!("[groups.default]\n{records}"))
+        };
+        for values in [["0 .", "10 a.example."], ["10 a.example.", "0 ."]] {
+            let text = mx(&values).unwrap_err().to_string();
+            assert!(text.contains("null MX record must be the only"), "{text}");
+        }
+        assert!(mx(&["0 .", "0 ."]).is_ok());
+        assert!(mx(&["10 a.example.", "20 b.example."]).is_ok());
+        assert!(mx(&["0 ."]).is_ok());
     }
 
     #[test]
@@ -1864,5 +2004,39 @@ mod tests {
         let text = error("[[clients]]\nmatch = \"bad-client\"\ngroups = [\"adutls\"]");
         assert!(text.contains("bad-client") && text.contains("adutls"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_wildcard_stops_at_a_name_that_exists() {
+        let text = "[groups.default]\n[[records]]\nname = \"*.apps.example\"\nip = \"192.0.2.1\"\n\
+            [[records]]\nname = \"x.apps.example\"\ntxt = \"t\"\n\
+            [[records]]\nname = \"b.c.apps.example\"\ntxt = \"t\"\n";
+        let config = Config::parse(text).unwrap();
+        // The nearest wildcard is always there. `wildcard_stop` tells if a name stops it.
+        let stop = |name: &str| config.wildcard_stop(name, &|other| other == "pi.apps.example");
+        assert!(config.wildcard_records("x.apps.example").is_some());
+        assert_eq!(stop("z.apps.example"), None);
+        assert_eq!(stop("a.d.apps.example"), None);
+        assert_eq!(stop("c.d.apps.example"), None);
+        // The name has a record, or a name below it has.
+        assert_eq!(stop("x.apps.example"), Some(true));
+        assert_eq!(stop("c.apps.example"), Some(true));
+        assert_eq!(stop("y.x.apps.example"), Some(false));
+        assert_eq!(stop("a.b.c.apps.example"), Some(false));
+        // A name that exists for another reason, for example a record of Pi-hole.
+        assert_eq!(stop("q.pi.apps.example"), Some(false));
+        assert_eq!(stop("pi.apps.example"), Some(true));
+        assert_eq!(stop("other.example"), None);
+    }
+
+    #[test]
+    fn special_names_have_switches_and_zones_are_checked() {
+        let config = Config::parse("[groups.default]\n").unwrap();
+        let switches = config.special_domains();
+        assert!(switches.test_domain && switches.home_arpa && switches.private_reverse);
+        let text = "[groups.default]\n[dns]\nprivate_reverse_upstream = [\"10.in-addr.arpa.\"]";
+        assert!(Config::parse(text).unwrap().reverse_to_upstream("10.in-addr.arpa"));
+        assert_error("[dns]\nprivate_reverse_upstream = [\"x.10.in-addr.arpa\"]", "private reverse zone");
+        assert_error("[dns]\nprivate_reverse_upstream = [\"example\"]", "private reverse zone");
     }
 }

@@ -10,6 +10,7 @@ import subprocess
 import time
 import urllib.request
 
+import dns.edns
 import dns.exception
 import dns.flags
 import dns.message
@@ -122,6 +123,44 @@ class TestListen(E2ETestCase):
                 size = int.from_bytes(client.read(2), "big")
                 assert dns.message.from_wire(client.read(size)).answer
 
+    def test_tcp_keepalive_option(self) -> None:
+        """Send the idle time to a client that asks for it (RFC 7828).
+
+        Given a server with `tcp_idle_seconds` of 7
+        When a client sends an empty keepalive option over TCP or UDP
+        Then the TCP reply has the option with the time in units of 100 ms
+        And the UDP reply has no option
+        And a TCP reply to a query without the option has none
+        """
+        self.serve(extra="tcp_idle_seconds = 7")
+        asked = dns.message.make_query(
+            "www.example.test",
+            "A",
+            use_edns=0,
+            options=[dns.edns.GenericOption(11, b"")],
+        )
+        address = ("127.0.0.1", self.ports[0])
+        reply = dns.query.tcp(asked, address[0], port=address[1], timeout=5)
+        found = [(o.otype, o.data) for o in reply.options]
+        assert found == [(11, b"\x00\x46")]
+        reply = dns.query.udp(asked, address[0], port=address[1], timeout=5)
+        assert not reply.options
+        plain = dns.message.make_query("www.example.test", "A", use_edns=0)
+        reply = dns.query.tcp(plain, address[0], port=address[1], timeout=5)
+        assert not reply.options
+
+    def test_idle_connection_closes(self) -> None:
+        """Close a connection after the idle time.
+
+        Given a server with `tcp_idle_seconds` of 1
+        When a client sends no query on a TCP connection
+        Then the server closes it
+        """
+        self.serve(extra="tcp_idle_seconds = 1")
+        with self.connect() as client:
+            client.settimeout(4)
+            assert client.recv(1) == b""
+
     def test_slow_query_does_not_delay_the_next(self) -> None:
         """Answer the queries of one connection concurrently.
 
@@ -208,6 +247,26 @@ class TestListen(E2ETestCase):
         assert reply is not None
         assert reply[:2] == b"\x12\x34"
         assert dns.rcode.to_text(reply[3] & 15) == "FORMERR"
+
+    def test_bad_opt_record(self) -> None:
+        """Send an OPT record with a FORMERR reply for a wrong OPT record.
+
+        Given a query with a correct question and two OPT records
+        When the server gets it
+        Then the reply is FORMERR
+        And the reply has the question and an empty OPT record
+        """
+        self.serve()
+        question = b"\x03www\x07example\x04test\x00\x00\x01\x00\x01"
+        opt = b"\x00\x00\x29\x04\xd0" + bytes(6)
+        header = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x02"
+        reply = self.udp(header + question + opt + opt)
+        assert reply is not None
+        message = dns.message.from_wire(reply)
+        assert message.rcode() == dns.rcode.FORMERR
+        assert message.id == 0x1234
+        assert message.question[0].name.to_text() == "www.example.test."
+        assert message.edns == 0
 
     def test_reply_is_not_answered(self) -> None:
         """Ignore a reply.

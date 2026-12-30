@@ -241,7 +241,7 @@ impl ListIndex {
                     matches.push(ListMatch { list: record.list, entry: Entry::Exact(suffix.to_owned()) });
                 }
             }
-            let Some((_, parent)) = suffix.split_once('.') else { break };
+            let Some(parent) = crate::domain::parent(suffix) else { break };
             suffix = parent;
         }
         matches.sort_by_key(|m| m.list);
@@ -291,6 +291,13 @@ mod tests {
         assert!(lists(&i, "badexample.com").is_empty());
         assert_eq!(lists(&i, "file.zip"), [1]);
         assert_eq!(lists(&i, "zip"), [1]);
+    }
+
+    #[test]
+    fn a_dot_inside_a_label_is_not_a_border() {
+        let i = index(&[(0, S("cdn.example")), (1, S("example"))]);
+        assert_eq!(lists(&i, "a.cdn.example"), [0, 1]);
+        assert_eq!(lists(&i, "x\\.cdn.example"), [1]);
     }
 
     #[test]

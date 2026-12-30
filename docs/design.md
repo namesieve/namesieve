@@ -283,7 +283,7 @@ Known limits:
 `namesieve` also reads `GET /api/config/dns`: the records in `dns.hosts` and `dns.cnameRecords`. Other tools, such as `external-dns`, write names there. It reads them together with the leases and keeps a copy on disk in the same way. It never writes to Pi-hole. `leases.records = false` turns this off.
 
 - The order for a name is: a record of the config, a record of Pi-hole, a reservation, a wildcard, a lease. A lease cannot take the name of a record.
-- A name without a dot also answers with `dns.local_domain` appended.
+- A name without a dot also answers with `dns.local_domain` appended. A name with the first label `wpad`, `isatap` or `localhost` is also ignored, with a warning, the same as for a lease. Only a record of the config can have these names.
 - The API uses `http`, so a person on the network can change the reply. Thus only a name without a dot, a name in `dns.local_domain` and a name in `leases.record_domains` is used. Other entries are ignored, with a warning.
 - With an address record for only IPv4 or only IPv6, a device with a reservation for the same name adds its address of the other kind.
 - A reply with more than 10,000 names is an error, and the old records stay.
@@ -297,21 +297,36 @@ Known limits:
 `serve` answers each query from the first source that has an answer:
 
 1. A local record. The reply has the AA flag and TTL 0. A type without an address gets no data (NODATA). The query does not go upstream. A record without a dot also answers with `dns.local_domain` appended, the same as `dns.expandHosts` of Pi-hole. This includes a wildcard such as `*.apps`. A CNAME or SRV target without a dot gets `dns.local_domain` too, except `localhost`. A name with a trailing dot (`nas.`) is complete: it does not get `dns.local_domain`. This is the form of a root name in a zone file. A name in a record, also a complete one, has at most 253 characters (a longer name does not fit in a DNS message). If a name is too long with `dns.local_domain` appended, `check` rejects the config. Names from the Pi-hole API do not use the trailing dot rule.
-   A record is `ip`, `cname`, `txt`, `srv`, `mx`, `caa`, `https`, `svcb`, `tlsa` or `sshfp`. The last six take the zone file form, the text that `dig` prints. A name in such a value is complete: `local_domain` is not added. Put `;`, `(` and `)` in quotes. A name `*.domain` answers all names below the domain, not the domain itself. An exact record has priority over a device name, and the name of a reservation over a wildcard. A wildcard has priority over the name of a lease (see "Client identity from Pi-hole DHCP"). The nearest wildcard wins, also below a name that has its own record. A wildcard under `arpa` is an error. An exact name without an address or CNAME record keeps its other types: they resolve the same as without the record, and a name at home has no data for them. The record also takes the name from a lease without a reservation.
+   A record is `ip`, `cname`, `txt`, `srv`, `mx`, `caa`, `https`, `svcb`, `tlsa` or `sshfp`. The last six take the zone file form, the text that `dig` prints. A name in such a value is complete: `local_domain` is not added. Put `;`, `(` and `)` in quotes. A name `*.domain` answers all names below the domain, not the domain itself. An exact record has priority over a device name, and the name of a reservation over a wildcard. A wildcard has priority over the name of a lease (see "Client identity from Pi-hole DHCP"). A wildcard follows RFC 4592, section 3.3.1. It does not apply to a name that exists. A name exists if it has a record of the config or of Pi-hole, a wildcard, or a record below it. For such a name, the reply is local and has no data (NOERROR), also outside `dns.local_domain`, and it does not go upstream. A local record below a name that a wildcard covers makes that name exist. Example: with `*.apps.example`, a TXT record `_acme-challenge.web.apps.example` removes the wildcard address of `web.apps.example`: it has no data. Names below an existing name, with no wildcard of their own at that level, get NXDOMAIN. The target of a local CNAME follows the same rule and does not go upstream when it exists. Example: with `*.apps.example` and a TXT record at `x.apps.example`, `A x.apps.example` has no data and `A y.x.apps.example` is NXDOMAIN, but `A z.apps.example` has the wildcard address. With `*.home.example` and `*.apps.home.example`, the name `apps.home.example` has no address. The rules for the names of devices do not change: a wildcard still keeps its names from a device, so a guest cannot take the name `grafana` if a record exists below `grafana.home.example`. A wildcard under `arpa` is an error. An exact name without an address or CNAME record keeps its other types: they resolve the same as without the record, and a name at home has no data for them. The record also takes the name from a lease without a reservation.
+   A `mandatory` list of an HTTPS or SVCB record is sorted for the wire form (RFC 9460). `check` rejects a list that has a key two times, the key `mandatory`, or a key that the record does not have. A null MX record (`0 .`) must be the only MX record of its name (RFC 7505), else `check` rejects it.
    A CNAME record is the only record of its name. The reply follows local records. The upstream resolves a target that is not local. The lists and lights out do not apply to the target. `check` rejects a CNAME loop, and a chain of more than 16 local CNAME records.
    A PTR query for the address of a local record gets the name of the first record with that address.
-2. A PTR query for a private address: NXDOMAIN, the same as `dns.bogusPriv` of Pi-hole. It does not go upstream. With a `[[forwards]]` network, the DHCP server answers it (see "Forward the LAN to the DHCP server"), after the block decision.
+2. A name that has a fixed meaning, for each type. It does not go upstream.
+   - A name in a private reverse zone (RFC 6303 and RFC 7793, the same list as `dns.bogusPriv` of Pi-hole): the zone name has the SOA record and the NS record `localhost`, and no data for other types. A name of a local address has no data for a type other than PTR. A name with fewer labels than an address (for example `23.10.in-addr.arpa`) has no data, because names can be below it (RFC 8020). All other names are NXDOMAIN. `special_domains.private_reverse = false` sends these names to the upstream. `dns.private_reverse_upstream` lists single zones (for example `["10.in-addr.arpa"]`) that go to the upstream. A `[[forwards]]` network has priority: the DHCP server answers the PTR query (see "Forward the LAN to the DHCP server"), after the block decision, and the other types of an address of the network go to the same DHCP server, so that a private address does not go to the public upstream.
+   - `onion` (RFC 7686) and `invalid` (RFC 6761): NXDOMAIN, for the name and all names below it.
+   - `test` (RFC 6761): the same. `special_domains.test_domain = false` sends the names to the upstream.
+   - `localhost` and the names below it (RFC 6761): `127.0.0.1` and `::1`, and no data for other types.
+   - `home.arpa` (RFC 8375): the name has no data, and the names below it are NXDOMAIN. `special_domains.home_arpa = false` sends them to the upstream. A DS query for `home.arpa` always goes to the upstream, because the parent zone has that answer.
+   A local record, a lease, `dns.local_domain` and a `[[forwards]]` domain have priority over the reserved names, so a network can forward `home.arpa` or `test` to its own server. A reserved name with a local record, or with local records below it, has no data (NOERROR) and not NXDOMAIN, also if `dns.local_domain` is another domain. The SOA query for the unsigned `dns.local_domain` gets an SOA record in the answer.
 3. A block decision. A null address reply has TTL 2, the same as Pi-hole.
-4. NXDOMAIN for a name that stays at home: a name in `dns.local_domain`, or an A or AAAA query for a name without a dot (`dns.domainNeeded` of Pi-hole). Pi-hole has this rule off by default. Here it is always on, because a plain name has no meaning outside the home. A forward for the domain replaces this NXDOMAIN with the answer of the DHCP server. A device selects its own name, and this can be `com`. So DS, DNSKEY, NS and SOA queries for a plain device name go to the upstream.
+4. A name that stays at home: a name with local records below it, and `dns.local_domain` itself, have no data (NOERROR, RFC 4592 and RFC 8020). Local records outside `dns.local_domain` do not make such a name. If a forward has the name, the DHCP server answers first, and only its NXDOMAIN becomes no data. Other names stay home with NXDOMAIN: a name in `dns.local_domain`, or an A or AAAA query for a name without a dot (`dns.domainNeeded` of Pi-hole). Pi-hole has this rule off by default. Here it is always on, because a plain name has no meaning outside the home. A forward for the domain replaces this NXDOMAIN with the answer of the DHCP server. A device selects its own name, and this can be `com`. So DS, DNSKEY, NS and SOA queries for a plain device name go to the upstream.
 5. The cache.
 6. An upstream server.
+
+More rules of the server:
+
+- A negative reply that the server makes (NXDOMAIN or no data, local, blocked, reserved and private reverse names) has an SOA record in the authority section (RFC 2308), so that clients can cache it. The owner is `dns.local_domain`, the private reverse zone, the reserved domain, or else the queried name. The TTL and the minimum field are 2 seconds, the same as the block TTL, so that an operator who changes a list or a record does not wait long. With `dns.zone_key`, this is the SOA of the signed zone, and its TTL is 2 too. A reply with DO has the signed proof, as before. A DS query for the signed zone itself has no SOA, because the parent zone has the answer.
+- `ANY` for a local name that exists gets one HINFO record (RFC 8482), with and without DO. The signed zone signs it for a client with DO.
+- A query without the RD flag gets an answer from local data, the DHCP server of a forward and the cache only. A name that is not in the cache gets REFUSED, and no query goes upstream. A stale cache entry answers without a refresh. The checks of the peer, the update and the tests send RD.
+- A query for a type that only a query has gets no forward: type 128 (NXNAME, RFC 9824), OPT and TSIG get FORMERR, AXFR and IXFR get REFUSED.
 
 An answer from step 5 or 6 also has its CNAME, HTTPS and SVCB targets checked for the client, unless an allow match permits the name (see "Block decisions"). A blocked target gives the block reply for the queried name.
 
 An answer from step 5 or 6 must not have a private address (`dns.rebind_protection`, on by default). If not, a web page could point its own name at a device at home, and then read from it (DNS rebinding). The whole answer is blocked, with NODATA and the reason `private address in the answer`.
 
-- Private is: loopback, RFC 1918, link-local, site-local, unique local, shared (`100.64.0.0/10`) and `0.0.0.0/8`, `::`. An IPv4 address in a mapped, compatible, NAT64 (`64:ff9b::/96`) or 6to4 address counts, and the local NAT64 network `64:ff9b:1::/48` is private. The address hints of HTTPS and SVCB records count too.
+- Private is: loopback, RFC 1918, link-local, site-local, unique local, shared (`100.64.0.0/10`), `0.0.0.0/8`, `::`, `192.0.0.0/24` (but not `192.0.0.9`, `192.0.0.10`, and `192.0.0.170` and `192.0.0.171`, the names `ipv4only.arpa` of DNS64 and 464XLAT, also inside a NAT64 address), the benchmark ranges `198.18.0.0/15` and `2001:2::/48`, IPv4 multicast and reserved addresses (`224.0.0.0/3`, with the broadcast address) and IPv6 multicast (`ff00::/8`). An IPv4 address in a mapped, compatible, translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`), 6to4, ISATAP (`::5efe:a.b.c.d` with any prefix) or Teredo address counts. The forms can be nested (ISATAP in a 6to4 prefix), so each form is checked. A Teredo address has two IPv4 addresses, the server and the client, and one private address is enough. The local NAT64 network `64:ff9b:1::/48` is private. The address hints of HTTPS and SVCB records count too.
 - `0.0.0.0` does not pass, because some systems connect it to the host itself. An upstream that blocks a name with `0.0.0.0` thus gives NODATA.
+- A name can have a dot inside a label (`x\.cdn.example`). All checks of a name against a domain compare labels, not text: this name is below `example`, and not below `cdn.example`. This is true for list entries, `dns.rebind_allow`, `dns.local_domain`, forwards, local records and the DNSSEC skip of private reverse zones. An allow regex never matches a name that has an escaped dot (a `\` in the name), so that `(\.|^)cdn\.example$` does not allow `x\.cdn.example`. A deny regex keeps its text match.
 - An allow match does not disable this check. `dns.rebind_allow` has the domains that can have private addresses, with all names below them. The name of the query must be in it. A CNAME target is not sufficient, because an attacker can point an alias at a permitted name.
 - Some known names have such an address, and need an entry: `plex.direct` for Plex at home, and the block lists of mail filters, which answer with `127.0.0.x`.
 - Local records and device names are not checked. If a local CNAME record has a target on the internet, the target is the name of the query to the upstream, so the target must be in `dns.rebind_allow`.
@@ -324,20 +339,27 @@ An answer from step 5 or 6 must not have a private address (`dns.rebind_protecti
 | Cache size, `dns.cache_size` | 10000 answers. 0 disables the cache. |
 | Cache memory | 8 KiB for each answer of `dns.cache_size` on average, so 78 MiB by default. The size of an answer is an estimate for the worst case. At the limit, the answers that expire first leave. |
 | Largest cached answer | 4096 bytes of records, without name compression. A larger answer goes to the client, but not to the cache. With a `dns.cache_size` of less than about 100, the memory limit can make this smaller. |
-| Expired answers, `dns.serve_stale_seconds` | 3600 seconds, as in Pi-hole. The reply has a TTL of 0, and one query to the upstream gets a new answer. A failed query keeps the old answer, also when it fails DNSSEC validation. An expired reply never has the AD flag. A client with the DO flag does not get an expired answer whose signatures are past their validity time. `namesieve_cache_stale_hits_total` counts the hits that had expired. The maximum is 86400 seconds. 0 disables this. |
-| Cache key | Name (lower case) and type |
+| Expired answers, `dns.serve_stale_seconds` | 3600 seconds, as in Pi-hole. The reply has a TTL of 30 seconds (RFC 8767 section 4), and one query to the upstream gets a new answer. A failed query keeps the old answer, also when it fails DNSSEC validation. An expired reply never has the AD flag. A client with the DO flag does not get an expired answer whose signatures are past their validity time. `namesieve_cache_stale_hits_total` counts the hits that had expired. The maximum is 86400 seconds. 0 disables this. |
+| Cache key | Name (lower case), type, and for DNSSEC off whether the query to the upstream had the DO flag |
 | Queries that wait for an upstream | 150 at most, also across a reload. More get REFUSED, the same as dnsmasq. |
 | Queries of one client that wait for an upstream | 100 at most for one IPv4 address or IPv6 /64, also across a reload. More get REFUSED. One client with pipelined connections cannot use all 150. A browser asks for A, AAAA and HTTPS for each name, so 30 names on a cold cache are 90 queries. With 100, one busy client resolves normally and 50 slots stay for the others. All hosts of an IPv6 /64 share the limit. A loopback client has no limit of its own, because a local forwarder asks for all the clients behind it. The total limit still holds for it. A forwarder that is not on loopback has one limit for all its clients. A lookup in the cache does not use a slot. |
 | Upstream response code | NOERROR, NXDOMAIN and REFUSED go to the client. Others become SERVFAIL. |
 | EDNS version | Only version 0. Others get BADVERS. |
-| `SIGHUP` | Reads the config, the lists and the leases again, and empties the cache. After an error, the old config stays. A change of `dns.listen` or `dns.tcp_connections` needs a restart. |
+| A message that does not parse | The reply is FORMERR with the ID, the opcode and RD of the query. If the question is correct and the message has an OPT record (for example two of them, or one with a wrong length), the reply has the question and an empty OPT record (RFC 6891 section 7). Otherwise it has only the header. |
+| `SIGHUP` | Reads the config, the lists and the leases again, and empties the cache. After an error, the old config stays. A change of `dns.listen`, `dns.tcp_connections` or `dns.tcp_idle_seconds` needs a restart. |
 | Cached replies | Answers, NXDOMAIN and NODATA. A negative reply needs an SOA record. A CNAME chain to nothing uses the negative TTL. |
 | Longest cache time | 86400 seconds. The TTLs in a cached reply are not longer than its cache time. |
+| TTL of a record set | An upstream answer gets the lowest TTL of the set for all records of the set, also for its signatures (RFC 2181 section 5.2). This is before the cache and before the reply. |
+| Invalid TTL | A TTL of an upstream record with the top bit set (above 2147483647) counts as 0 (RFC 2181 section 8). The answer is not cached. |
 | Upstream address | IP address. The default port is 53, or 853 with `tls://`. |
 | DoT certificate | It must name the IP address of the server. |
+| Upstream without EDNS | If an upstream answers FORMERR, NOTIMP or BADVERS to a query with an OPT record, the server asks again once without it (RFC 6891 section 7). If that works, the next queries for 60 seconds have no OPT record, so there is no second query for each name. After one answer with an OPT record, the server knows that the upstream has EDNS, and this memory is off until the next restart or reload. If not, the server of one domain could turn EDNS off for all names with a FORMERR. The memory is for all upstreams together. An answer to a query without EDNS has no signatures, so the cache does not keep it for clients with DO. The memory is not for the queries of the DNSSEC validation, which need EDNS. |
+| Records that do not belong to the query | The server removes the answer records that are not for the name of the query or for its CNAME and DNAME chain, with the signatures of the kept records. It removes the authority records that are not an SOA, NSEC or NSEC3 record, or a signature for one. This is before the cache, the check for private addresses and the reply, so all three see the same records. The records for the name of the query get its case. |
+| Random case of the query name (0x20) | On a query without DNSSEC validation, the server uses random case in the name for UDP, and checks it in the reply. If the case is wrong, the server asks again over TCP (`hickory`). If TCP fails, it asks once more over UDP without the check, for at most 1 second. If that reply has the name in lower case, the upstream changes the case, and the names have no random case for 5 minutes. A false reply alone cannot start this time, because TCP must fail too. An upstream that drops TCP packets costs the first client a wait of 5 seconds. The queries to the servers of `[[forwards]]` have no random case, because small DHCP servers can change the case and have no TCP. Most servers keep the case. The validator of `hickory` makes its own queries without 0x20, because DNSSEC protects those answers. |
 | Upstream failure | SERVFAIL, if there is no expired answer. It is not cached. |
 | Largest UDP reply | 1232 bytes. A larger reply is truncated, so the client uses TCP. |
-| Idle TCP connection | 10 seconds after the last query, then the replies in work |
+| Padding (RFC 7830, RFC 8467) | A reply on DoT is padded to a multiple of 468 bytes if the query has the padding option. A reply on UDP, TCP or DoT without the option has no padding. The server has no DoH. Queries to an upstream are padded to a multiple of 128 bytes if all upstreams use DoT. This is only for the queries of a server with DNSSEC off, because the validator of `hickory` makes its own queries without padding. |
+| Idle TCP connection, `dns.tcp_idle_seconds` | 10 seconds after the last query (1 to 3600), then the replies in work (RFC 9210 section 4.2). The rest of a message must follow its start within 10 seconds. A client that sends an empty `edns-tcp-keepalive` option (RFC 7828) over TCP or DoT gets the option back with this time in units of 100 ms. A UDP query gets no such option. |
 | Queries of one TCP or DoT connection | At most 16 in work at the same time. The replies can change their order (RFC 7766). |
 | TCP connections, `dns.tcp_connections` | 150 for TCP and 150 more for DoT. At the limit, the connection that is idle for the longest time closes, and the new client gets its place. Idle means that no complete query is in work. If all have a query in work, the new connection closes at once. |
 | TCP connections of one client | 16 for one IPv4 address or IPv6 /64, for TCP and for DoT. At the limit, the oldest idle connection of the same address or /64 closes. If all 16 have a query in work, the new connection closes at once. All devices of a home can share one IPv6 /64, so a device with 16 slow queries can keep the others from TCP and DoT for that time. A flood of new connections from the same address or /64 can also do this, most of all to DoT. |
@@ -392,7 +414,7 @@ Two instances must give the same answers. `[peer]` connects them. Without this s
 
 An instance does not take lists, leases or records from its peer. It keeps its own copies on disk, so a failed download or a stopped Pi-hole does not remove data that it had. Thus a bad peer can change only the switches. Query logs, metrics and the cache stay local.
 
-The config hash does not include the settings of one host: `[peer]`, `[update]`, `[metrics]`, `[log]`, `[downloads]`, and in `[dns]` the listeners, the TLS files, `cache_size` and `tcp_connections`. It does not include comments, the order of the keys, or the content of other files, such as `dns.zone_key`.
+The config hash does not include the settings of one host: `[peer]`, `[update]`, `[metrics]`, `[log]`, `[downloads]`, and in `[dns]` the listeners, the TLS files, `cache_size`, `tcp_connections` and `tcp_idle_seconds`. It does not include comments, the order of the keys, or the content of other files, such as `dns.zone_key`.
 
 ### Protocol
 
@@ -400,6 +422,7 @@ The config hash does not include the settings of one host: `[peer]`, `[update]`,
 2. The caller sends one line of JSON: its version, how long it runs, the config hash, the list hashes, the pin of the updater, and all switches.
 3. The peer takes each switch that is newer than its own, saves it, and sends its own state in the same form.
 4. The caller does the same with the reply. Now the two have the same switches.
+5. The updater of a host asks with the key `probe` set. The peer sends its state and does not take the switches or the run time of the question.
 
 Each message has the full state, so a lost message needs no repair, and an instance does not send a received change again.
 
@@ -434,7 +457,7 @@ A change of `[peer]` or of its files needs a restart.
 - One query at a time makes new signatures, away from the threads that answer other queries. UDP and TCP queries share this queue, so a flood over TCP delays new signatures, but not other answers.
 - A name or a type that does not exist has a compact proof (RFC 9824): `NOERROR` with one NSEC record. Without DO, the reply stays `NXDOMAIN`.
 - Only records from the config, Pi-hole, a lease or the apex get a signature. Data from an upstream never does.
-- With DO, an `ANY` query gets an HINFO record (RFC 8482), and an `RRSIG` query gets `REFUSED`.
+- With DO, an `ANY` query gets a signed HINFO record (RFC 8482), and an `RRSIG` query gets `REFUSED`.
 - The zone is complete: a name in the local domain that has no record does not exist. The lists and lights out do not apply to it.
 - A blocked local name gets no signature, so a validating client sees it as bogus.
 - The apex has SOA, NS and DNSKEY records.
@@ -449,7 +472,7 @@ List downloads also use TLS 1.3 and offer the hybrid groups first. They also acc
 
 A list with an `https` URL does not follow a redirect to `http`. An `http` URL in the config has no TLS.
 
-The API of Pi-hole v6 has no post-quantum exchange, so `leases.url` with `https` does not work with Pi-hole. `http` sends the password as clear text.
+The API of Pi-hole v6 has no post-quantum exchange, so `leases.url` with `https` does not work with Pi-hole. `http` sends the password as clear text. `compare --pihole` with an `http` URL and `--password-file` writes the same warning.
 
 Certificate signatures are classical: no public CA signs with a post-quantum key.
 
@@ -458,7 +481,7 @@ Certificate signatures are classical: no public CA signs with a post-quantum key
 `dns.tls_listen` gives the addresses, usually port 853. `dns.tls_certificate` and `dns.tls_key` are PEM files. A path that is not absolute starts at the directory of the config.
 
 - The ALPN protocol is `dot`.
-- The same limits as TCP, with a separate count: `dns.tcp_connections`, 16 per client, and 10 seconds for an idle connection or a handshake.
+- The same limits as TCP, with a separate count: `dns.tcp_connections`, 16 per client, `dns.tcp_idle_seconds` for an idle connection, and 10 seconds for a handshake.
 - SIGHUP reads the certificate and key again. A new address needs a restart.
 - The clients must trust the certificate. Its name must be the one that the client uses for the server.
 
@@ -472,10 +495,12 @@ Forward queries to plain or DoT servers. The `unbound` upstream of a Pi-hole hos
 |---|---|
 | All records validate | The answer. The AD flag is set if the client sends AD or DO. |
 | A zone that is not signed | The answer, without AD |
+| A zone with only RSASHA1 (RFC 9905) | The answer, without AD |
 | A signature is wrong or absent in a signed zone | SERVFAIL, if there is no expired answer. It is not cached. |
-| The reply is larger than 16 KiB without name compression | SERVFAIL, the same as for a wrong signature |
+| The reply is larger than 16 KiB without name compression, or needs too much signature work | SERVFAIL, the same as for a wrong signature |
 | The client sends CD | The data as the upstream sends it, without AD. The cache is not used, also with DNSSEC off. |
 | The client does not send DO | RRSIG, NSEC and NSEC3 records are removed |
+| DNSSEC is off and the client sends DO | The query to the upstream has the DO flag, so that the client can validate for itself (RFC 4035 section 3.2.1). The reply has the signatures and no AD flag. Answers with and without the flag are two cache entries. Signatures make an answer larger, so more answers pass over the limit of the largest cached answer, and are not cached. |
 | A query in a reverse zone of a private address (RFC 6303, RFC 7793) | Not validated. These zones are not signed. |
 | A blocked name or a local record | No validation |
 | A name of a forward, and its PTR queries | Not validated. These zones are not signed. |
@@ -484,11 +509,46 @@ Forward queries to plain or DoT servers. The `unbound` upstream of a Pi-hole hos
 
 A private name that only the upstream knows, below a zone that says it does not exist, gets SERVFAIL. Use a local record for it.
 
-The validation makes NS, DS and DNSKEY queries for itself. `namesieve` keeps their replies for their TTL, at most 60 seconds. It does not keep a reply larger than 4096 bytes, also counted without name compression. The replies together use at most 64 MiB, as an estimate for the worst case. It also keeps the last 64 results of the validation, with their records. A reply with more than 16 KiB, counted without name compression, or with more than 1 MiB of memory in the estimate, gets SERVFAIL before the validation: queries that wait for a key hold copies of their replies. A client that sends CD still gets it. For NSEC3, more than 50 iterations give an answer that is not secure, and more than 150 give SERVFAIL.
+### Queries of the validation
 
-`dns.negative_trust_anchors` is a list of domains that are not validated, with all names below them (RFC 7646). Use it for a private name that only the upstream knows, below a zone that proves that the name does not exist. Without it, such a name gets SERVFAIL. A CNAME from another domain into a listed domain is still validated. An upstream that validates needs its own anchor for the domain.
+The validation makes NS, DS and DNSKEY queries for itself.
+
+- Each of them has the CD flag (RFC 6840, section 5.9), so that an upstream that validates does not give SERVFAIL for a zone that it thinks is bogus. A name below a negative trust anchor is also asked with CD.
+- `namesieve` keeps their replies for their TTL, at least 5 seconds and at most 60 seconds. With the 5 seconds, all steps of one validation see the same records, also for a TTL of 0. The replies together use at most 64 MiB, as an estimate for the worst case.
+- Validations that need the same reply at the same time share one query.
+- `namesieve` also keeps the last 64 good results of the validation, with their records. It does not keep a bad result: a query that has no work left would then make a zone fail for all clients.
+- A reply with more than 16 KiB, counted without name compression, or with more than 1 MiB of memory in the estimate, gets SERVFAIL before the validation: queries that wait for a key hold copies of their replies. A client that sends CD still gets it.
+
+### Limits for the signature work
+
+RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures and with keys that have the same tag. `hickory` checks the keys above a record set again for each signature of the set, at the same time. With 8 signatures, the work grows 8 times for each zone below the root: 3 zones used 43 seconds of CPU for one query.
+
+- `namesieve` looks at each upstream reply before `hickory`. A record set with more than one signature keeps one: the first that a key of the signer made. Thus the work grows only by a constant for each zone. A set with one signature has no additional check.
+- A DNSKEY set keeps all its valid signatures. This check is additional, one time for each query to the upstream. Another record set in the reply to a DNSKEY query keeps the first signature that can be valid, without a check. A question for its keys could wait for itself.
+- All signature checks for one client query share a budget of 500 units, also those for its CNAME targets. A check with P-256 or Ed25519 costs 1 unit, with RSA 3 units, and with P-384 or RSA of more than 4096 bits 10 units. `namesieve` counts its own checks, and the most that `hickory` can do with each DNSKEY reply that it gets. Above the budget, the answer is SERVFAIL, and there is a warning.
+- One reply can cost at most 100 units before `hickory` gets it. This work also counts for the client query.
+- The size of the budget comes from measurements on an x86 computer. One check needs 0.05 ms with P-256, 0.04 ms with Ed25519, 0.02 to 0.07 ms with RSA of 2048 to 4096 bits, and 0.57 ms with P-384. 138 real names needed at most 68 units with a cold cache: deep names, names that do not exist, CNAME chains through some signed zones, two algorithms, `.gov` and `.mil`. Thus a real answer has a margin of 7 times. The most that an attack used was 30 ms of CPU for one query, for each number of zones.
+- NSEC3 with more than 150 iterations gives SERVFAIL. There is one limit, as RFC 9276, section 4 asks. A second, lower limit for an answer that is not secure lets an attacker who changes replies remove the AD flag. The limit 150 keeps each zone that was valid before.
+- The validations have their own threads: one less than the CPU cores, but at least one. A flood of bad answers cannot use the threads that answer other queries. With one core, the system divides the time. There is no limit for validations that wait for a name server, so a dead server does not stop other names. The limit for all queries that wait for an upstream still applies. A validation ends after 20 seconds.
+
+### Rules that `hickory` 0.26.4 does not have
+
+- RFC 4035, section 5.2: if a zone has a DS set, a DS record or a trust anchor must prove a key that signed the DNSKEY set. `hickory` accepts a DNSKEY set without a signature if each key has a DS record. `namesieve` gives SERVFAIL. Without a DS set the zone is not secure, and its keys do not count.
+- RFC 4509, section 3: a SHA-1 DS record does not count if the DS set has a stronger digest. If only a SHA-1 record proves the key, the zone gets SERVFAIL. A DS set with only SHA-1 records stays valid.
+- RFC 9905: a zone whose DS records are only for RSASHA1 or RSASHA1-NSEC3-SHA1 (algorithms 5 and 7) is not secure, and also the zones below it. The answers have no AD flag, also if the signatures are wrong. `namesieve` validates the DS set before it accepts wrong data for this reason. It remembers at most 1024 such zones. If a zone also has another algorithm, an answer that only an RSASHA1 signature proves is accepted, without the AD flag.
+
+Known limit: `hickory` 0.26.4 does not support the signature algorithm ED448 (algorithm 16, RFC 9904 asks validators to support it). A zone that has only ED448 keys is treated as not signed: its answers are valid and have no AD flag. This is correct for an algorithm that is not known. Add a test and remove this limit when `hickory` supports the algorithm.
 
 Known defect: a correct wildcard answer from a zone that uses NSEC gets SERVFAIL. The fix is in `hickory` ([PR #4055](https://github.com/hickory-dns/hickory-dns/pull/4055), merged 2026-11-06), but not in version 0.26.4. Upgrade when a release has it, then remove the expected-failure marks in `e2e/test_dnssec.py`.
+
+### Negative trust anchors
+
+`dns.negative_trust_anchors` is a list of domains that are not validated, with all names below them (RFC 7646). An entry is one of these:
+
+- A domain. It has no end. Use it for a private name that only the upstream knows, below a zone that proves that the name does not exist. Without it, such a name gets SERVFAIL.
+- A table `{ domain = "x.example", until = 2027-02-01 }`. Use it for a public zone that is broken for some time (RFC 7646 asks for an end). `until` is `YYYY-MM-DD` (the start of that day, UTC) or `YYYY-MM-DDTHH:MM:SSZ`, with or without quotes. After it, the names are validated again. `check` and the start give a warning, and the server logs a warning for a query below the domain.
+
+If two entries are for the same name, one that has not ended is sufficient. A CNAME from another domain into a listed domain is still validated. An upstream that validates needs its own anchor for the domain.
 
 ## Metrics and logs
 
@@ -599,6 +659,8 @@ If the two programs are not the same at the start, a power loss stopped an updat
 - The second instance changes only when the first one has a newer version, or the pinned one. In that state, the first one starts nothing. So the two do not update at the same time. The peers tell each other the pin. While the two are different, the updater installs nothing without `--force`.
 - The second instance gets a tested version, also if there are many releases on one day. Each release stays for 7 days for this reason.
 - If the peer does not answer, there is no update.
+- The updater asks the peer itself, over the pinned TLS connection of `[peer]`, with the key of this host. It does not use `control.sock`, because the user of `serve` owns that socket and a bad server could tell a false version or run time. The question has `"probe": true`. The peer answers with its state and takes nothing from the question. An older peer does not know the key. It takes the question as a normal exchange, so for up to 30 seconds (until the next normal exchange) it sees a short run time of this host, and it reports a different list with a warning in its log. A short run time can only delay an update. A wrong key or certificate on this host is an error of the updater. A peer that does not answer is a wait.
+- A bad local server can stop the updates: it can hold the connection place of the peer, or fail the health check. It cannot start an update too early.
 - If a version is not healthy on the second instance, the first one also gets no more updates. The metrics show this. After a correction, run `update --force` on the first one.
 - After a crash or a restart of the first instance, the 24 hours start again.
 - An instance that waits for its peer does not reset `namesieve_update_age_seconds`. A normal wait is a little more than one day. So a larger age shows a wait that does not end.

@@ -160,7 +160,10 @@ impl Engine {
     fn rule(&self, name: &str, groups: &GroupSet, wanted: impl Fn(&RuleConfig) -> bool) -> Option<RuleId> {
         let matches = |rule: &RuleConfig| match &rule.matcher {
             Matcher::Exact(exact) => exact == name,
-            Matcher::Regex(regex) => regex.is_match(name),
+            // A dot inside a label must not match `\.` of an allow regex (no cost without `\`).
+            Matcher::Regex(regex) => {
+                (rule.action != ListAction::Allow || !name.contains('\\')) && regex.is_match(name)
+            }
         };
         let mut rules = self.config.rules().iter();
         let found = rules.position(|r| wanted(r) && r.groups.intersects(groups) && matches(r));
@@ -170,8 +173,7 @@ impl Engine {
 
 /// The fixed reply for a special domain, if its switch is on.
 fn special_reply(switches: SpecialDomains, name: &str, qtype: QueryType) -> Option<BlockReply> {
-    let in_resolver_arpa =
-        name.strip_suffix("resolver.arpa").is_some_and(|p| p.is_empty() || p.ends_with('.'));
+    let in_resolver_arpa = crate::domain::is_within(name, "resolver.arpa");
     match name {
         "use-application-dns.net" if switches.mozilla_canary && qtype != QueryType::Other => {
             Some(BlockReply::NxDomain)
@@ -238,6 +240,25 @@ mod tests {
     fn allow_rule_beats_special_domain() {
         let e = engine(&rule("allow", "exact", "mask.icloud.com", "default"), &[]);
         assert_decision(&e, "mask.icloud.com", Allow, Reason::AllowRule(RuleId(0)));
+    }
+
+    #[test]
+    fn an_allow_regex_does_not_match_an_escaped_dot() {
+        let allow = rule("allow", "regex", "(\\.|^)cdn\\.example$", "default");
+        let e = engine(&allow, &[]);
+        assert_decision(&e, "a.cdn.example", Allow, Reason::AllowRule(RuleId(0)));
+        assert_decision(&e, "x\\.cdn.example", Pass, Reason::NoMatch);
+        // A deny regex keeps its text match.
+        let deny = rule("deny", "regex", "(\\.|^)cdn\\.example$", "default");
+        let e = engine(&deny, &[]);
+        assert_decision(&e, "x\\.cdn.example", Block(BlockReply::NullAddress), Reason::DenyRegex(RuleId(0)));
+    }
+
+    #[test]
+    fn an_escaped_dot_is_not_in_resolver_arpa() {
+        let e = engine("", &[]);
+        assert_decision(&e, "x.resolver.arpa", Block(BlockReply::NoData), Reason::SpecialDomain);
+        assert_decision(&e, "x\\.resolver.arpa", Pass, Reason::NoMatch);
     }
 
     #[test]

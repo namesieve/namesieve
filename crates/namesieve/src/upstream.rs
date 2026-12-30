@@ -1,42 +1,94 @@
 //! Forward queries to the upstream servers, and validate the answers.
 
 use crate::cache::Answer;
-use crate::chain::ChainCache;
+use crate::chain::{ChainCache, WORK};
 use crate::log;
+use crate::policy::{self, Work};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverOpts};
 use hickory_resolver::net::dnssec::DnssecDnsHandle;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::xfer::FirstAnswer;
 use hickory_resolver::net::{DnsError, DnsHandle, NetError};
+use hickory_resolver::proto::dnssec::rdata::DNSSECRData;
 use hickory_resolver::proto::dnssec::{Proof, TrustAnchors};
 use hickory_resolver::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, Query, ResponseCode,
 };
-use hickory_resolver::proto::rr::{Name, Record, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::proto::serialize::binary::BinEncodable;
 use hickory_resolver::{NameServerPool, PoolContext, TlsConfig};
 use namesieve_core::config::Upstream;
 use namesieve_core::domain::is_private_reverse;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::task::JoinSet;
 
 type Pool = NameServerPool<TokioRuntimeProvider>;
 
-/// Above this count of NSEC3 iterations, an answer is not secure.
-const NSEC3_SOFT: u16 = 50;
-/// Above this count, an answer gets `ServFail`.
-const NSEC3_HARD: u16 = 150;
+/// Above this count of NSEC3 iterations, an answer gets `ServFail`. RFC 9276, section 4: the point where
+/// an answer is not secure is the same, so an attacker cannot make a zone insecure with a high count.
+const NSEC3_LIMIT: u16 = 150;
 /// Most validation results that stay. Each holds its records. `chain` limits their size.
 /// A result that leaves costs one more signature check.
 const VALIDATIONS: usize = 64;
+/// Longest time of one validation. Each query to the upstream has its own limit. This one is for a fault that
+/// makes a validation wait for itself: it must not keep the place of a client query.
+const VALIDATION_TIME: Duration = Duration::from_secs(20);
+/// The threads of the validations.
+static THREADS: Mutex<Option<Runtime>> = Mutex::new(None);
+/// Time in which queries to the upstream have no EDNS after it answered FORMERR or NOTIMP to one.
+const LEGACY_TIME: Duration = Duration::from_secs(60);
+/// Time in which the names have no random case after a server changed the case and had no TCP.
+const FOLD_TIME: Duration = Duration::from_secs(300);
+/// Longest wait for the second query, without the check of the case.
+const FOLD_WAIT: Duration = Duration::from_secs(1);
+
+/// A time that ends by itself.
+struct Period {
+    started: Instant,
+    /// The end, in milliseconds after `started`.
+    until: AtomicU64,
+}
+
+impl Period {
+    fn new() -> Period {
+        Period { started: Instant::now(), until: AtomicU64::new(0) }
+    }
+
+    fn millis(time: Duration) -> u64 {
+        u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn is_active(&self) -> bool {
+        Period::millis(self.started.elapsed()) < self.until.load(Ordering::Relaxed)
+    }
+
+    fn start(&self, length: Duration) {
+        self.until.store(Period::millis(self.started.elapsed() + length), Ordering::Relaxed);
+    }
+}
 
 /// The upstream servers. The pool selects a server and tries again after an error.
 pub struct Upstreams {
     pool: Pool,
     /// Present if DNSSEC is on.
-    validator: Option<DnssecDnsHandle<ChainCache<Pool>>>,
-    /// Negative trust anchors.
-    unvalidated: Vec<Name>,
+    validator: Option<Validator>,
+    /// Negative trust anchors, with the end time of some in seconds since 1970.
+    unvalidated: Vec<(Name, Option<u64>)>,
     /// The warnings can have the names of the queries.
     log_names: bool,
+    /// Pad the queries, because all servers use DoT (RFC 8467).
+    pad: bool,
+    /// Use random case in the names (0x20).
+    random_case: bool,
+    /// The queries have no EDNS.
+    no_edns: Period,
+    /// An answer had an OPT record, so the upstream knows EDNS.
+    edns_works: AtomicBool,
+    /// The names have no random case.
+    no_random_case: Period,
 }
 
 impl Upstreams {
@@ -45,44 +97,140 @@ impl Upstreams {
     pub fn new(
         servers: &[Upstream],
         anchors: Option<TrustAnchors>,
-        unvalidated: &[String],
+        unvalidated: &[(String, Option<u64>)],
         log_names: bool,
     ) -> Result<Upstreams, String> {
+        let pad = servers.iter().all(|server| server.tls);
         let tls = TlsConfig { config: crate::tls::upstream()? };
         let context = Arc::new(PoolContext::new(ResolverOpts::default(), tls));
         let servers = servers.iter().map(name_server);
         let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
-        let validator = anchors.map(|anchors| {
-            let handle = DnssecDnsHandle::with_trust_anchor(ChainCache::new(pool.clone()), Arc::new(anchors));
-            // Lower than the defaults of hickory. RFC 9276 asks zones to use no iterations.
-            let handle = handle.nsec3_iteration_limits(Some(NSEC3_SOFT), Some(NSEC3_HARD));
-            handle.validation_cache_size(VALIDATIONS)
-        });
-        Ok(Upstreams { pool, validator, unvalidated: anchor_names(unvalidated)?, log_names })
+        let validator = anchors.map(|anchors| Validator::new(pool.clone(), anchors)).transpose()?;
+        Ok(Upstreams {
+            pool,
+            validator,
+            unvalidated: anchor_names(unvalidated)?,
+            log_names,
+            pad,
+            // The check of the case is only for UDP.
+            random_case: !pad,
+            no_edns: Period::new(),
+            edns_works: AtomicBool::new(false),
+            no_random_case: Period::new(),
+        })
+    }
+
+    /// Send the names as they are.
+    pub fn without_random_case(self) -> Upstreams {
+        Upstreams { random_case: false, ..self }
+    }
+
+    /// If this server validates the answers. It then asks for signatures for all queries.
+    pub fn validates(&self) -> bool {
+        self.validator.is_some()
+    }
+
+    /// If `name` is below a negative trust anchor that has not ended.
+    fn is_unvalidated(&self, name: &Name) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+        is_active(name, &self.unvalidated, now)
     }
 
     /// Ask the upstream servers. An error gives a `ServFail` answer.
     ///
     /// With `checking_disabled` the client validates for itself.
     pub async fn ask(&self, query: Query, checking_disabled: bool) -> Answer {
+        self.ask_signed(query, checking_disabled, false).await.0
+    }
+
+    /// Ask the upstream servers. With `dnssec_ok` the query has the DO flag also if DNSSEC is off.
+    /// A client that validates for itself needs the signatures (RFC 4035 section 3.2.1).
+    /// The second value is false if the query had no EDNS, and so no DO flag.
+    pub async fn ask_signed(&self, query: Query, checking_disabled: bool, dnssec_ok: bool) -> (Answer, bool) {
+        let name = query.name().clone();
+        let (mut answer, edns) = self.ask_servers(query, checking_disabled, dnssec_ok).await;
+        answer.keep_related(&name);
+        answer.tidy_ttls();
+        (answer, edns)
+    }
+
+    /// Send a query without DNSSEC validation. A server that answers FORMERR or NOTIMP to a query
+    /// with EDNS gets one more query without it (RFC 6891 section 7). If the server answers that
+    /// one, the next queries in `LEGACY_TIME` have no EDNS, so a server without EDNS costs one
+    /// more query only once in a while. After one answer with an OPT record, the server knows EDNS.
+    /// Then an error is only for its own name, because the server of a domain can cause it.
+    ///
+    /// The second value is false if the answer is for a query without EDNS.
+    async fn send_plain(
+        &self,
+        query: Query,
+        mut options: DnsRequestOptions,
+        checking_disabled: bool,
+    ) -> (Result<DnsResponse, NetError>, bool) {
+        let legacy = self.no_edns.is_active();
+        let first = request(query.clone(), options, checking_disabled, self.pad, !legacy);
+        let first = self.send_request(first).await;
+        if legacy {
+            return (first, false);
+        }
+        if matches!(&first, Ok(response) if response.edns.is_some()) {
+            self.edns_works.store(true, Ordering::Relaxed);
+        }
+        if !refuses_edns(&first) {
+            return (first, true);
+        }
+        options.use_edns = false;
+        let second = self.send_request(request(query, options, checking_disabled, false, false)).await;
+        if is_answer(&second) && !self.edns_works.load(Ordering::Relaxed) {
+            self.no_edns.start(LEGACY_TIME);
+        }
+        (second, false)
+    }
+
+    /// Send a request with random case in the name. After a reply with a wrong case, hickory asks
+    /// over TCP. If that fails, ask once more without the check. Only a reply that shows that the
+    /// server changes the case turns the random case off for `FOLD_TIME`.
+    async fn send_request(&self, request: DnsRequest) -> Result<DnsResponse, NetError> {
+        if !self.random_case || self.no_random_case.is_active() {
+            return self.pool.send(request).first_answer().await;
+        }
+        let first = self.pool.send(with_random_case(request.clone())).first_answer().await;
+        if !matches!(&first, Err(error) if error.is_transport_error()) {
+            return first;
+        }
+        let mut second = with_random_case(request);
+        second.options_mut().case_randomization = false;
+        let sent = second.queries.first().map(|query| query.name().clone());
+        let second = tokio::time::timeout(FOLD_WAIT, self.pool.send(second).first_answer()).await;
+        let Ok(second) = second else { return first };
+        if matches!(&second, Err(error) if error.is_transport_error()) {
+            return first;
+        }
+        if sent.is_some_and(|sent| folds_case(&second, &sent)) {
+            self.no_random_case.start(FOLD_TIME);
+        }
+        second
+    }
+
+    async fn ask_servers(&self, query: Query, checking_disabled: bool, dnssec_ok: bool) -> (Answer, bool) {
         let mut options = DnsRequestOptions::default();
         options.use_edns = true;
         options.recursion_desired = true;
-        options.edns_set_dnssec_ok = self.validator.is_some();
+        options.edns_set_dnssec_ok = self.validator.is_some() || dnssec_ok;
         let name = query.name().clone();
         let text = name.to_ascii().to_ascii_lowercase();
         let text = text.trim_end_matches('.');
-        let skip = is_private_reverse(text) || is_within(&name, &self.unvalidated);
+        let skip = is_private_reverse(text) || self.is_unvalidated(&name);
         let validator = self.validator.as_ref().filter(|_| !checking_disabled && !skip);
         let shown = self.log_names.then_some(&name);
-        let result = match validator {
-            Some(validator) => validator.lookup(query, options).first_answer().await,
+        let (result, edns) = match validator {
+            Some(validator) => (validator.ask(query, options).await, true),
             None => {
-                let request = request(query, options, checking_disabled);
-                self.pool.send(request).first_answer().await
+                let unchecked = checking_disabled || (self.validator.is_some() && skip);
+                self.send_plain(query, options, unchecked).await
             }
         };
-        match result {
+        let answer = match result {
             Ok(response) if validator.is_some() => validated(&response, shown),
             Ok(response) => answer(&response, false),
             // hickory gives an answer without records as an error.
@@ -114,31 +262,208 @@ impl Upstreams {
                 log::repeated("upstream", line);
                 failed(ResponseCode::ServFail)
             }
-        }
+        };
+        (answer, edns)
     }
 }
 
-fn anchor_names(domains: &[String]) -> Result<Vec<Name>, String> {
-    let parse =
-        |d: &String| Name::from_ascii(d).map_err(|e| format!("error: negative trust anchor {d}: {e}"));
-    domains.iter().map(parse).collect()
+/// Use random case in the name of the query, and check it in the reply (0x20, draft-vixie-dnsext-dns0x20).
+/// This is only for UDP. If a server does not keep the case, hickory asks it again over TCP, which
+/// has no check. A reply of a server that keeps the case has random case in its names.
+/// `Answer::keep_related` gives them the case of the client.
+fn with_random_case(request: DnsRequest) -> DnsRequest {
+    let mut request = request;
+    let original = request.queries.first().cloned();
+    if let Some(query) = request.queries.first_mut() {
+        query.name.randomize_label_case();
+    }
+    request.options_mut().case_randomization = true;
+    request.with_original_query(original)
 }
 
-/// If `name` is one of the `anchors` or below one. The match is by label, without case.
-fn is_within(name: &Name, anchors: &[Name]) -> bool {
-    anchors.iter().any(|anchor| anchor.zone_of(name))
+/// If the upstream changed the random case of the name `sent` to lower case.
+fn folds_case(result: &Result<DnsResponse, NetError>, sent: &Name) -> bool {
+    let name = match result {
+        Ok(response) => response.queries.first().map(Query::name),
+        Err(NetError::Dns(DnsError::NoRecordsFound(none))) => Some(none.query.name()),
+        Err(_) => None,
+    };
+    let lower = sent.to_lowercase();
+    !sent.eq_case(&lower) && name.is_some_and(|name| name.eq_case(&lower))
 }
 
-/// A request with the CD flag as the client set it.
-fn request(query: Query, options: DnsRequestOptions, checking_disabled: bool) -> DnsRequest {
+/// If the upstream refused the query because of its OPT record.
+fn refuses_edns(result: &Result<DnsResponse, NetError>) -> bool {
+    let refused = [ResponseCode::FormErr, ResponseCode::NotImp, ResponseCode::BADVERS];
+    matches!(result, Err(NetError::Dns(DnsError::ResponseCode(code))) if refused.contains(code))
+}
+
+/// If the upstream gave an answer, also one without records. Not a failure of the server.
+fn is_answer(result: &Result<DnsResponse, NetError>) -> bool {
+    matches!(result, Ok(_) | Err(NetError::Dns(DnsError::NoRecordsFound(_))))
+}
+
+/// The DNSSEC validation. It has its own threads, so that it cannot stop the other work of the server.
+struct Validator {
+    handle: DnssecDnsHandle<ChainCache<Pool>>,
+    chain: ChainCache<Pool>,
+    threads: Handle,
+}
+
+impl Validator {
+    fn new(pool: Pool, anchors: TrustAnchors) -> Result<Validator, String> {
+        let anchors = Arc::new(anchors);
+        let chain = ChainCache::new(pool, Arc::clone(&anchors));
+        let handle = DnssecDnsHandle::with_trust_anchor(chain.clone(), anchors)
+            // Lower than the defaults of hickory. RFC 9276 asks zones to use no iterations.
+            .nsec3_iteration_limits(Some(NSEC3_LIMIT), Some(NSEC3_LIMIT))
+            .validation_cache_size(VALIDATIONS)
+            // Do not keep a failure. One query that has no more work or gets no reply below a zone would
+            // make this zone fail for all clients.
+            .negative_validation_ttl(Duration::ZERO..=Duration::ZERO);
+        Ok(Validator { handle, chain, threads: threads()? })
+    }
+
+    async fn ask(&self, query: Query, options: DnsRequestOptions) -> Result<DnsResponse, NetError> {
+        let (handle, chain) = (self.handle.clone(), self.chain.clone());
+        // The set stops the task if the client query stops.
+        let mut task = JoinSet::new();
+        let lookup = async move {
+            let result = handle.lookup(query, options).first_answer().await;
+            without_sha1(result, &handle, &chain, options).await
+        };
+        task.spawn_on(WORK.scope(Arc::new(Work::new(policy::QUERY_WORK)), lookup), &self.threads);
+        let result = tokio::time::timeout(VALIDATION_TIME, task.join_next()).await;
+        result.ok().flatten().and_then(Result::ok).unwrap_or(Err(NetError::Message("the validation stopped")))
+    }
+}
+
+/// The threads of the validations: one less than the CPU cores, but at least one. A reload keeps them.
+fn threads() -> Result<Handle, String> {
+    let mut threads = THREADS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = &*threads {
+        return Ok(runtime.handle().clone());
+    }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(cores.saturating_sub(1).max(1))
+        .thread_name("dnssec")
+        // Look for replies and new queries after each signature check, not after many.
+        .event_interval(1)
+        .global_queue_interval(1)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("error: cannot start the threads of the validation: {e}"))?;
+    let handle = runtime.handle().clone();
+    *threads = Some(runtime);
+    Ok(handle)
+}
+
+/// RFC 9905: a zone that has only DS records for RSASHA1 is not secure, and also the zones below it.
+/// `hickory` does not know this rule, so change the proof of their records.
+async fn without_sha1(
+    mut result: Result<DnsResponse, NetError>,
+    handle: &DnssecDnsHandle<ChainCache<Pool>>,
+    chain: &ChainCache<Pool>,
+    options: DnsRequestOptions,
+) -> Result<DnsResponse, NetError> {
+    let mut zones: Vec<(Name, bool)> = Vec::new();
+    let (response, denial): (&mut Message, _) = match &mut result {
+        Ok(response) => (response, None),
+        Err(NetError::Dns(DnsError::Nsec { query, response, proof, .. })) => {
+            (&mut **response, Some((query.name().clone(), proof)))
+        }
+        Err(_) => return result,
+    };
+    let records = response.answers.iter_mut().chain(&mut response.authorities);
+    let proofs = records.map(|record| (record.name.clone(), &mut record.proof));
+    for (name, proof) in proofs.chain(denial) {
+        let Some(zone) = chain.sha1_zone(&name) else { continue };
+        if *proof != Proof::Secure {
+            // A false DS reply must not open a secure zone, so validate it.
+            let known = zones.iter().find(|(known, _)| *known == zone).map(|(_, sha1)| *sha1);
+            let sha1 = match known {
+                Some(sha1) => sha1,
+                None => {
+                    let sha1 = has_only_sha1(&zone, handle, options).await;
+                    zones.push((zone, sha1));
+                    sha1
+                }
+            };
+            if !sha1 {
+                continue;
+            }
+        }
+        *proof = Proof::Insecure;
+    }
+    result
+}
+
+/// If a secure DS set of `zone` has only RSASHA1.
+async fn has_only_sha1(
+    zone: &Name,
+    handle: &DnssecDnsHandle<ChainCache<Pool>>,
+    options: DnsRequestOptions,
+) -> bool {
+    let query = Query::query(zone.clone(), RecordType::DS);
+    let Ok(response) = handle.lookup(query, options).first_answer().await else { return false };
+    let mut set = response.answers.iter().filter(|r| r.record_type() == RecordType::DS);
+    set.all(|record| record.proof == Proof::Secure)
+        && policy::is_only_sha1(&policy::ds_set(zone, &response.answers))
+}
+
+fn anchor_names(anchors: &[(String, Option<u64>)]) -> Result<Vec<(Name, Option<u64>)>, String> {
+    let parse = |(domain, end): &(String, Option<u64>)| match Name::from_ascii(domain) {
+        Ok(name) => Ok((name, *end)),
+        Err(e) => Err(format!("error: negative trust anchor {domain}: {e}")),
+    };
+    anchors.iter().map(parse).collect()
+}
+
+/// If `name` is one of the `anchors` or below one, and the anchor has no end or an end after `now`.
+/// The match is by label, without case. If all of them have ended, there is a warning.
+fn is_active(name: &Name, anchors: &[(Name, Option<u64>)], now: u64) -> bool {
+    let mut ended = None;
+    for (anchor, end) in anchors.iter().filter(|(anchor, _)| anchor.zone_of(name)) {
+        if end.is_none_or(|end| now < end) {
+            return true;
+        }
+        ended = Some(anchor);
+    }
+    if let Some(anchor) = ended {
+        log::repeated("dnssec", format!("warning: the negative trust anchor {anchor} has ended"));
+    }
+    false
+}
+
+/// A request with the CD flag as the client set it. With `pad`, its size is a multiple of 128.
+/// Without `edns`, it has no OPT record.
+fn request(
+    query: Query,
+    options: DnsRequestOptions,
+    checking_disabled: bool,
+    pad: bool,
+    edns: bool,
+) -> DnsRequest {
     let mut message = Message::query();
     message.add_query(query);
     message.metadata.recursion_desired = true;
     message.metadata.checking_disabled = checking_disabled;
+    if !edns {
+        return DnsRequest::new(message, options);
+    }
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
     edns.set_dnssec_ok(options.edns_set_dnssec_ok);
     message.set_edns(edns);
+    if pad
+        && let Some(padding) = message
+            .to_bytes()
+            .ok()
+            .and_then(|bytes| crate::padding::option(bytes.len(), crate::padding::QUERY_BLOCK))
+    {
+        message.edns.iter_mut().for_each(|edns| edns.options_mut().insert(padding.clone()));
+    }
     DnsRequest::new(message, options)
 }
 
@@ -159,8 +484,22 @@ fn validated(response: &DnsResponse, shown: Option<&Name>) -> Answer {
     if records().any(|r| matches!(r.proof, Proof::Bogus | Proof::Indeterminate)) {
         return bogus(shown);
     }
-    let secure = records().next().is_some() && records().all(|r: &Record| r.proof == Proof::Secure);
+    let secure = records().next().is_some()
+        && records().all(|r: &Record| r.proof == Proof::Secure)
+        && !uses_sha1(response);
     answer(response, secure)
+}
+
+/// If a signature that proved the answer uses RSASHA1 or RSASHA1-NSEC3-SHA1 (RFC 9905). This is for a
+/// zone that also has a DS record or a trust anchor for another algorithm.
+fn uses_sha1(response: &DnsResponse) -> bool {
+    let all = response.answers.iter().chain(&response.authorities);
+    all.filter(|r| r.proof == Proof::Secure).any(|r| match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(signature)) => {
+            policy::is_sha1_algorithm(signature.input().algorithm)
+        }
+        _ => false,
+    })
 }
 
 /// A negative answer that has no proof. A bogus record still gives `ServFail`.
@@ -207,11 +546,28 @@ fn name_server(upstream: &Upstream) -> NameServerConfig {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_anchor_ends_at_its_end_time() {
+        let list =
+            [("a.example", Some(100)), ("b.example", None), ("c.example", Some(100)), ("c.example", None)];
+        let anchors = super::anchor_names(&list.map(|(name, end)| (name.to_owned(), end))).unwrap();
+        let active = |name: &str, now| {
+            let name = hickory_resolver::proto::rr::Name::from_ascii(name).unwrap();
+            super::is_active(&name, &anchors, now)
+        };
+        assert!(active("x.a.example.", 99));
+        assert!(!active("x.a.example.", 100));
+        // An anchor without an end stays.
+        assert!(active("x.b.example.", u64::MAX));
+        // Also if the same domain has an entry that has ended.
+        assert!(active("x.c.example.", u64::MAX));
+    }
+
+    #[test]
     fn an_anchor_matches_by_label() {
-        let anchors = super::anchor_names(&["bogus.signed.test".to_owned()]).unwrap();
+        let anchors = super::anchor_names(&[("bogus.signed.test".to_owned(), None)]).unwrap();
         let below = |name: &str| {
             let name = hickory_resolver::proto::rr::Name::from_ascii(name).unwrap();
-            super::is_within(&name, &anchors)
+            super::is_active(&name, &anchors, 0)
         };
         assert!(below("bogus.signed.test.") && below("A.Bogus.Signed.test."));
         assert!(!below("xbogus.signed.test.") && !below("signed.test."));
@@ -220,6 +576,7 @@ mod tests {
     }
 
     use super::*;
+    use hickory_resolver::proto::dnssec::Algorithm;
     use hickory_resolver::proto::op::OpCode;
     use hickory_resolver::proto::rr::rdata::A;
     use hickory_resolver::proto::rr::{Name, RData};
@@ -231,6 +588,101 @@ mod tests {
         let mut message = Message::response(0, OpCode::Query);
         message.add_answer(record);
         DnsResponse::from_message(message).unwrap()
+    }
+
+    /// A validated answer with a signature that has this algorithm and proof.
+    fn signed_answer(algorithm: Algorithm, proof: Proof) -> Answer {
+        use hickory_resolver::proto::dnssec::rdata::{RRSIG, SigInput};
+        use hickory_resolver::proto::rr::SerialNumber;
+        let input = SigInput {
+            type_covered: RecordType::A,
+            algorithm,
+            num_labels: 2,
+            original_ttl: 60,
+            sig_expiration: SerialNumber::new(2_000_000_000),
+            sig_inception: SerialNumber::new(1_000_000_000),
+            key_tag: 1,
+            signer_name: Name::from_ascii("example.").unwrap(),
+        };
+        let data = RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![1; 64])));
+        let mut signature = Record::from_rdata(Name::from_ascii("a.example.").unwrap(), 60, data);
+        signature.proof = proof;
+        let mut message = Message::response(0, OpCode::Query);
+        message.add_answer(response(Proof::Secure).answers[0].clone());
+        message.add_answer(signature);
+        validated(&DnsResponse::from_message(message).unwrap(), None)
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn an_answer_that_a_sha1_signature_proves_is_not_secure() {
+        for algorithm in [Algorithm::RSASHA1, Algorithm::RSASHA1NSEC3SHA1] {
+            let answer = signed_answer(algorithm, Proof::Secure);
+            // The answer is not refused, but it has no AD flag.
+            assert_eq!((answer.code, answer.answers.len(), answer.secure), (ResponseCode::NoError, 2, false));
+        }
+        assert!(signed_answer(Algorithm::RSASHA256, Proof::Secure).secure);
+    }
+
+    #[test]
+    fn a_padded_query_has_a_size_that_is_a_multiple_of_128() {
+        for text in ["a.example.", "much-longer-name.example.", "x.y.z.a.b.c.d.e.f.g.h.example."] {
+            let query = Query::query(Name::from_ascii(text).unwrap(), RecordType::A);
+            let size = |pad| {
+                request(query.clone(), DnsRequestOptions::default(), false, pad, true)
+                    .to_bytes()
+                    .unwrap()
+                    .len()
+            };
+            assert_eq!(size(true) % 128, 0, "{text}");
+            assert!(size(false) < size(true) + 1 && size(false) % 128 != 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_an_answer_without_edns_support_gets_a_second_query() {
+        let code = |code| Err(NetError::Dns(DnsError::ResponseCode(code)));
+        for refused in [ResponseCode::FormErr, ResponseCode::NotImp, ResponseCode::BADVERS] {
+            assert!(refuses_edns(&code(refused)));
+        }
+        for other in [ResponseCode::ServFail, ResponseCode::Refused] {
+            assert!(!refuses_edns(&code(other)));
+        }
+        assert!(!refuses_edns(&Err(NetError::Timeout)) && !refuses_edns(&Ok(response(Proof::Secure))));
+        assert!(is_answer(&Ok(response(Proof::Secure))) && !is_answer(&Err(NetError::Timeout)));
+        assert!(!is_answer(&code(ResponseCode::FormErr)));
+    }
+
+    #[test]
+    fn only_a_reply_in_lower_case_shows_a_server_that_changes_the_case() {
+        let sent = Name::from_ascii("Www.ExAmple.").unwrap();
+        let reply = |text: &str| {
+            let mut message = Message::response(0, OpCode::Query);
+            message.add_query(Query::query(Name::from_ascii(text).unwrap(), RecordType::A));
+            Ok(DnsResponse::from_message(message).unwrap())
+        };
+        assert!(folds_case(&reply("www.example."), &sent));
+        assert!(!folds_case(&reply("Www.ExAmple."), &sent) && !folds_case(&reply("wWw.example."), &sent));
+        assert!(!folds_case(&Err(NetError::Timeout), &sent));
+        // The random case can be all lower case. Then the reply shows nothing.
+        let lower = Name::from_ascii("www.example.").unwrap();
+        assert!(!folds_case(&reply("www.example."), &lower));
+    }
+
+    #[test]
+    fn queries_are_padded_only_if_all_servers_use_tls() {
+        let server = |tls| Upstream { address: "192.0.2.1:53".parse().unwrap(), tls };
+        let pad = |servers: &[Upstream]| Upstreams::new(servers, None, &[], false).unwrap().pad;
+        assert!(pad(&[server(true), server(true)]));
+        assert!(!pad(&[server(true), server(false)]) && !pad(&[server(false)]));
+    }
+
+    #[test]
+    fn a_request_without_edns_has_no_opt_record() {
+        let query = Query::query(Name::from_ascii("a.example.").unwrap(), RecordType::A);
+        let plain = request(query.clone(), DnsRequestOptions::default(), true, true, false);
+        assert!(plain.edns.is_none() && plain.metadata.checking_disabled);
+        assert!(request(query, DnsRequestOptions::default(), false, false, true).edns.is_some());
     }
 
     #[test]

@@ -1,5 +1,8 @@
 """Scenarios of the lights out mode."""
 
+import socket
+import threading
+
 from base import E2ETestCase
 
 RECORDS = {
@@ -197,3 +200,36 @@ class TestLightsOut(E2ETestCase):
         self.given_file("list-cache/lights-out.json", '{"kids": true}')
         self.serve("")
         self.then_dark()
+
+    def test_control_characters_of_the_server(self) -> None:
+        """Do not print control characters of the server.
+
+        Given a server that sends control characters in its replies
+        When root runs the lights out command
+        Then the output of the command has no control character
+        """
+        self.given_config(config(53, ""))
+        self.given_file("list-cache/x", "")
+        path = self.workdir / "list-cache/control.sock"
+        replies = [b"error: \x1b[2J bad\n", b"kids: \x1b[2J off\n"]
+        with socket.socket(socket.AF_UNIX) as control:
+            control.bind(str(path))
+            control.listen()
+
+            def answer() -> None:
+                for reply in replies:
+                    stream, _ = control.accept()
+                    with stream:
+                        stream.recv(100)
+                        stream.sendall(reply)
+
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            self.switch("--enable", "kids")
+            self.then_exit_code(1)
+            assert "bad" in self.result.stderr
+            assert "\x1b" not in self.result.stderr
+            self.switch()
+            self.then_exit_code(0)
+            assert "kids: ?[2J off" in self.result.stdout
+            thread.join(timeout=5)

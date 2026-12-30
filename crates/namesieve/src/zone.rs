@@ -3,6 +3,7 @@
 //! The signatures are made when a client asks, so that lease names and wildcards work. A name or a
 //! type that does not exist has a compact proof (RFC 9824): one NSEC record at the asked name.
 
+use crate::handler::BLOCK_TTL;
 use crate::log;
 use crate::rate;
 use hickory_server::proto::dnssec::crypto::EcdsaSigningKey;
@@ -125,7 +126,7 @@ impl Zone {
     /// The record of the apex with a type, if the zone has one.
     pub fn apex_record(&self, kind: RecordType) -> Option<Record> {
         let (ttl, data) = match kind {
-            RecordType::SOA => (0, RData::SOA(self.soa())),
+            RecordType::SOA => (BLOCK_TTL, RData::SOA(self.soa())),
             RecordType::NS => (0, RData::NS(NS(self.child("ns")))),
             RecordType::DNSKEY => (KEY_TTL, RData::DNSSEC(DNSSECRData::DNSKEY(self.dnskey.clone()))),
             _ => return None,
@@ -134,7 +135,7 @@ impl Zone {
     }
 
     fn soa(&self) -> SOA {
-        SOA::new(self.child("ns"), self.child("hostmaster"), 1, 3600, 600, 86_400, 0)
+        SOA::new(self.child("ns"), self.child("hostmaster"), 1, 3600, 600, 86_400, BLOCK_TTL)
     }
 
     fn child(&self, label: &str) -> Name {

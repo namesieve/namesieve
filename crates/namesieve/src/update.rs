@@ -3,7 +3,7 @@
 //! It is part of the program, but root runs it from the last good copy. Thus a bad release cannot stop the
 //! way back.
 
-use crate::{lights, log, metrics, peer};
+use crate::{log, metrics, peer};
 use aws_lc_rs::signature::{ML_DSA_87, UnparsedPublicKey};
 use hickory_resolver::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
@@ -272,14 +272,16 @@ impl Updater<'_> {
         }
     }
 
-    /// The state of the peer, from the running server.
+    /// The state of the peer, from the peer. Root asks it over the pinned TLS connection. The server of this
+    /// host has an unprivileged user, so its socket is not a source.
     fn peer(&self) -> Result<peer::Status, Stop> {
-        let reply = lights::ask(self.config, self.config_path, "peer\n")?;
-        let status: Option<peer::Status> =
-            serde_json::from_str(&reply).map_err(|e| format!("a wrong reply of the server: {e}"))?;
-        let status = status
-            .filter(|status| status.up && !status.version.is_empty())
-            .ok_or_else(|| Stop::Wait("no update: the peer does not answer".into()))?;
+        let status = peer::ask(self.config, self.config_path).map_err(|e| match e {
+            peer::Asked::Setup(text) => Stop::Failed(text),
+            peer::Asked::Down(text) => Stop::Wait(format!("no update: {text}")),
+        })?;
+        if !status.up || status.version.is_empty() {
+            return Err(Stop::Wait("no update: the peer does not answer".into()));
+        }
         // The text goes to a terminal and to the journal.
         if !status.version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)) {
             return Err(Stop::Failed(format!("the peer has a wrong version: {:?}", status.version)));

@@ -6,6 +6,7 @@ import socket
 import ssl
 import threading
 
+import dns.edns
 import dns.exception
 import dns.message
 import dns.query
@@ -109,6 +110,38 @@ class TestTls(E2ETestCase):
         self.when_query_over_tls("ads.example.com")
         self.then_answers_are("0.0.0.0")
         assert self.handshake(self.context()) == ("TLSv1.3", "dot")
+
+    def test_padding(self) -> None:
+        """Pad a reply to a client that asks for it (RFC 8467).
+
+        Given a server with a certificate
+        When a client asks over TLS with the padding option
+        Then the size of the reply is a multiple of 468 bytes
+        And a reply to a query without the option has no padding
+        """
+        self.serve()
+        host = "127.0.0.1"
+        names = ["nas.home.example", "ads.example.com", "x.example.net"]
+        with socket.create_connection((host, self.tls_ports[0]), 10) as raw:
+            with self.context().wrap_socket(raw, server_hostname=host) as tls:
+                for name in names:
+                    for padded in (True, False):
+                        options = [dns.edns.GenericOption(12, b"")]
+                        query = dns.message.make_query(
+                            name,
+                            "A",
+                            use_edns=0,
+                            options=options if padded else None,
+                        )
+                        wire = query.to_wire()
+                        tls.sendall(len(wire).to_bytes(2, "big") + wire)
+                        reply = read_framed(tls)
+                        found = dns.message.from_wire(reply).options
+                        if padded:
+                            assert len(reply) % 468 == 0, name
+                            assert [o.otype for o in found] == [12]
+                        else:
+                            assert not found
 
     def test_pipelined_queries_and_a_clean_close(self) -> None:
         """Answer queries that share one TLS connection.
