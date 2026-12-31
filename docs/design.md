@@ -699,7 +699,7 @@ If the two programs are not the same at the start, a power loss stopped an updat
 - Unit tests for each list format and each priority rule.
 - Property tests for the parser: no input can cause a panic.
 - Integration tests with a local stub upstream and a stub Pi-hole API.
-- End-to-end tests in Python with Given/When/Then scenarios. Leaf classes extend one base test class. `e2e/build_docs.py` writes the scenarios to `e2e/test_scenarios.md`.
+- End-to-end tests in Python with Given/When/Then scenarios. Each focus area is a folder with a base class that extends `BaseTestCase`. Leaf classes extend the base class of their area. `e2e/build_docs.py` writes the scenarios to `e2e/test_scenarios.md`.
 - `compare` against a Pi-hole, run by hand. It reads `/api/search/<domain>?partial=false` and does not change Pi-hole.
 
 Acceptance: `compare` uses at least 1,000 names in all tiers. It has no difference except those caused by list age. An earlier test of this method had 5,835 decisions, and 20 differed because of list age.

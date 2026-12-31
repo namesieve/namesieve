@@ -43,7 +43,10 @@ These rules apply to each person and each AI agent that changes this repo.
 - Write a failing test before the code. Test real behavior only.
 - Put Rust unit tests in the module that they test.
 - End-to-end tests are in `e2e/`, with `pytest` and not `unittest`.
-- Leaf classes extend `E2ETestCase` and contain only scenarios.
+- `e2e/base_test_case.py` has `BaseTestCase`, with the steps that more than one focus area uses.
+- Each focus area is a folder with its own base class, for example `CliBaseTestCase` in `e2e/cli/cli_base_test_case.py`.
+- Leaf classes extend the base class of their area and contain only scenarios.
+- Each class name in `e2e/` is unique.
 - Each scenario docstring has a summary line and Given, When and Then lines.
 - Run `make e2e-docs` after a scenario change.
 - Copy a table of the module (`dict(RECORDS)`) before a scenario changes it. A change stays for the next scenarios.
