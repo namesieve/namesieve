@@ -62,10 +62,8 @@ HYPHENS = ["-ads.example.test", "x.-foo.example.test", "-t.tracker.test"]
 class TestCname(UpstreamBaseTestCase):
     """The server checks the CNAME targets of an answer."""
 
-    def serve(self) -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port))
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_label_that_starts_with_a_hyphen(self) -> None:
         """Block a name with a label that starts with a hyphen.

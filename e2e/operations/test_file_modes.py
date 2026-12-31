@@ -1,13 +1,10 @@
 """Scenarios of the modes of files."""
 
-import contextlib
 import os
 
 import pytest
 
 from operations.operations_base_test_case import OperationsBaseTestCase
-from stubs.list_server import ListServer
-from stubs.pihole_server import StubPihole
 
 CONFIG = """
 [dns]
@@ -30,11 +27,9 @@ class TestFileModes(OperationsBaseTestCase):
     def sources(self):
         """Serve a list and leases, with the usual umask."""
         old = os.umask(0o022)
-        self.lists = ListServer("||ads.example.net^\n")
-        self.pihole = StubPihole()
+        self.given_lists()
+        self.given_pihole()
         yield
-        self.pihole.stop()
-        self.lists.stop()
         os.umask(old)
 
     def serve(self, extra: str = "") -> None:
@@ -43,17 +38,6 @@ class TestFileModes(OperationsBaseTestCase):
             list_url=self.lists.url, pihole_url=self.pihole.url
         )
         self.when_serving(text + extra)
-
-    def modes(self) -> dict[str, int]:
-        """Return the mode of each file in the directory of the copies.
-
-        Ignore a new file that the server renames during the read.
-        """
-        modes = {}
-        for file in (self.workdir / "list-cache").iterdir():
-            with contextlib.suppress(FileNotFoundError):
-                modes[file.name] = file.stat().st_mode & 0o777
-        return modes
 
     def test_new_files(self) -> None:
         """Make files that only the user of the server can read.
@@ -64,9 +48,7 @@ class TestFileModes(OperationsBaseTestCase):
         And each file has the mode 0600
         """
         self.serve()
-        self.when_run(
-            "lights-out", "--config", "config.toml", "--enable", "default"
-        )
+        self.when_lights_out("--enable", "default")
         self.then_exit_code(0)
         mode = (self.workdir / "list-cache").stat().st_mode & 0o777
         assert mode == 0o700

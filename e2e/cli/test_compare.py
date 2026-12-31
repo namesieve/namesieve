@@ -3,7 +3,6 @@
 import pytest
 
 from cli.cli_base_test_case import CliBaseTestCase
-from stubs.pihole_server import StubPihole
 
 MAC = "02:00:00:00:00:01"
 
@@ -29,32 +28,16 @@ groups = ["adults"]
 class TestCompare(CliBaseTestCase):
     """`compare` finds where the decisions differ from a Pi-hole."""
 
+    compare_config = CONFIG
+
     @pytest.fixture(autouse=True)
     def pihole_server(self):
         """Serve a Pi-hole with the same config as namesieve."""
-        self.pihole = StubPihole()
+        self.given_pihole()
         self.pihole.group(1, "adults")
         self.pihole.client(MAC, 1)
         self.pihole.entry("example.com", "gravity", "block", 0)
         self.pihole.entry("ads.other.example", "domains", "deny", 1)
-        yield
-        self.pihole.stop()
-
-    def when_compare(
-        self, names: str, *extra: str, text: str = CONFIG
-    ) -> None:
-        """Run `compare` with a list of names."""
-        self.given_config(text)
-        self.given_file("names.txt", names)
-        self.when_run(
-            "compare",
-            "--pihole",
-            self.pihole.url,
-            "--config",
-            "config.toml",
-            *extra,
-            "names.txt",
-        )
 
     def test_same_decisions(self) -> None:
         """Report no difference for equal configurations.

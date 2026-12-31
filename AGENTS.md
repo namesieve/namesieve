@@ -45,7 +45,8 @@ These rules apply to each person and each AI agent that changes this repo.
 - End-to-end tests are in `e2e/`, with `pytest` and not `unittest`.
 - `e2e/base_test_case.py` has `BaseTestCase`, with the steps that more than one focus area uses.
 - Each focus area is a folder with its own base class, for example `CliBaseTestCase` in `e2e/cli/cli_base_test_case.py`.
-- Leaf classes extend the base class of their area and contain only scenarios.
+- Leaf classes extend the base class of their area. They contain only their data, their setup (`config`, `serve`, fixtures) and scenarios.
+- Never import from another `test_*.py` file. Move the shared step to a base class.
 - Each class name in `e2e/` is unique.
 - Each scenario docstring has a summary line and Given, When and Then lines.
 - Run `make e2e-docs` after a scenario change.

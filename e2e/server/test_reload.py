@@ -6,7 +6,6 @@ import time
 import pytest
 
 from server.server_base_test_case import ServerBaseTestCase
-from stubs.list_server import ListServer
 
 RECORDS = {
     ("ads.example.net", "A"): ["192.0.2.66"],
@@ -34,33 +33,18 @@ start_wait_seconds = {wait}
 class TestReload(ServerBaseTestCase):
     """The server reads the config again on SIGHUP."""
 
+    records = RECORDS
+    config = staticmethod(config)
+
     @pytest.fixture(autouse=True)
     def list_server(self):
         """Serve a list for each scenario."""
-        self.lists = ListServer("||ads.example.net^\n")
-        yield
-        self.lists.stop()
+        self.given_lists()
 
     def url_list(self) -> str:
         """Return the config of the list of the list server."""
         url = self.lists.url
         return f'[[lists]]\nurl = "{url}"\ngroups = ["default"]\n'
-
-    def serve(self, extra: str = "", wait: int = 30) -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port, extra, wait))
-
-    def reload(self, extra: str, log: str = "config reloaded") -> None:
-        """Write a new config and send SIGHUP."""
-        self.given_config(config(self.upstream.port, extra))
-        self.server.send_signal(signal.SIGHUP)
-        self.then_server_logs(log)
-
-    def then_address(self, name: str, address: str) -> None:
-        """Check the address of a name."""
-        self.when_query(name)
-        self.then_answers_are(address)
 
     def test_new_rule(self) -> None:
         """Use a new rule after SIGHUP.
@@ -70,10 +54,10 @@ class TestReload(ServerBaseTestCase):
         Then the name is blocked
         """
         self.serve()
-        self.then_address("www.example.test", "192.0.2.80")
+        self.then_resolves("www.example.test", "192.0.2.80")
         rule = 'action = "deny"\nexact = "www.example.test"'
         self.reload(f'[[rules]]\n{rule}\ngroups = ["default"]')
-        self.then_address("www.example.test", "0.0.0.0")
+        self.then_resolves("www.example.test", "0.0.0.0")
 
     def test_config_with_an_error(self) -> None:
         """Keep the old config after an error.
@@ -86,7 +70,7 @@ class TestReload(ServerBaseTestCase):
         rule = 'action = "deny"\nexact = "www.example.test"'
         self.serve(f'[[rules]]\n{rule}\ngroups = ["default"]')
         self.reload("[nonsense]", "reload failed")
-        self.then_address("www.example.test", "0.0.0.0")
+        self.then_resolves("www.example.test", "0.0.0.0")
 
     def test_new_list(self) -> None:
         """Download a new list on reload.
@@ -96,9 +80,9 @@ class TestReload(ServerBaseTestCase):
         Then the names of the list are blocked
         """
         self.serve()
-        self.then_address("ads.example.net", "192.0.2.66")
+        self.then_resolves("ads.example.net", "192.0.2.66")
         self.reload(self.url_list())
-        self.then_address("ads.example.net", "0.0.0.0")
+        self.then_resolves("ads.example.net", "0.0.0.0")
 
     def test_removed_list(self) -> None:
         """Stop the downloads of a removed list.
@@ -114,7 +98,7 @@ class TestReload(ServerBaseTestCase):
         before = self.lists.requests
         time.sleep(2.5)
         assert self.lists.requests == before
-        self.then_address("ads.example.net", "192.0.2.66")
+        self.then_resolves("ads.example.net", "192.0.2.66")
 
     def test_stop_during_reload(self) -> None:
         """Stop at once during a reload.

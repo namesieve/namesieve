@@ -3,17 +3,16 @@
 import socket
 import threading
 
-from clients.clients_base_test_case import ClientsBaseTestCase
+from clients.clients_base_test_case import KID, ClientsBaseTestCase
 
 RECORDS = {
     ("school.example.test", "A"): ["192.0.2.80"],
     ("games.example.test", "A"): ["192.0.2.81"],
 }
-KID = "127.0.0.2"
 BOTH = "127.0.0.3"
 
 
-def config(upstream: int, kids: str) -> str:
+def config(upstream: int, kids: str = "lights_out = true") -> str:
     """Return a config with a group for children."""
     return f"""
 [dns]
@@ -47,34 +46,8 @@ ip = "192.0.2.10"
 class TestLightsOut(ClientsBaseTestCase):
     """A group in lights out gets only its allowed names."""
 
-    def serve(self, kids: str = "lights_out = true") -> None:
-        """Start an upstream and the server."""
-        if not self.upstream:
-            self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port, kids))
-
-    def restart(self, kids: str = "") -> None:
-        """Stop the server and start it again."""
-        self.server.terminate()
-        self.server.wait(timeout=10)
-        self.serve(kids)
-
-    def switch(self, *args: str) -> None:
-        """Run the lights out command."""
-        self.when_run("lights-out", "--config", "config.toml", *args)
-
-    def then_reply(self, source: str, name: str, address: str) -> None:
-        """Check the address that a client gets."""
-        self.when_query(name, source=source)
-        self.then_answers_are(address)
-
-    def then_open(self, source: str = KID) -> None:
-        """Check that a client gets a name that is not listed."""
-        self.then_reply(source, "games.example.test", "192.0.2.81")
-
-    def then_dark(self, source: str = KID) -> None:
-        """Check that a client does not get a name that is not listed."""
-        self.then_reply(source, "games.example.test", "0.0.0.0")
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_only_allowed_names(self) -> None:
         """Block all names but the allowed ones.
@@ -109,12 +82,12 @@ class TestLightsOut(ClientsBaseTestCase):
         """
         self.serve("")
         self.then_open()
-        self.switch("--enable", "kids")
+        self.when_lights_out("--enable", "kids")
         self.then_exit_code(0)
         self.then_dark()
-        self.switch()
+        self.when_lights_out()
         assert "kids: on" in self.result.stdout
-        self.switch("--disable", "kids")
+        self.when_lights_out("--disable", "kids")
         self.then_open()
 
     def test_switch_survives_restart(self) -> None:
@@ -125,10 +98,10 @@ class TestLightsOut(ClientsBaseTestCase):
         Then the switch has priority over the config
         """
         self.serve("")
-        self.switch("--enable", "kids")
-        self.restart()
+        self.when_lights_out("--enable", "kids")
+        self.restart("")
         self.then_dark()
-        self.switch("--disable", "kids")
+        self.when_lights_out("--disable", "kids")
         self.restart("lights_out = true")
         self.then_open()
 
@@ -140,7 +113,7 @@ class TestLightsOut(ClientsBaseTestCase):
         Then the reason is lights out
         """
         self.serve("")
-        self.switch("--enable", "kids")
+        self.when_lights_out("--enable", "kids")
         self.when_run(
             "explain",
             "games.example.test",
@@ -160,7 +133,7 @@ class TestLightsOut(ClientsBaseTestCase):
         Then the command fails with the name
         """
         self.serve()
-        self.switch("--enable", "guests")
+        self.when_lights_out("--enable", "guests")
         self.then_exit_code(1)
         assert "guests" in self.result.stderr
 
@@ -172,7 +145,7 @@ class TestLightsOut(ClientsBaseTestCase):
         Then the command says that serve does not run
         """
         self.given_config(config(53, ""))
-        self.switch("--enable", "kids")
+        self.when_lights_out("--enable", "kids")
         self.then_exit_code(1)
         assert "serve is not running" in self.result.stderr
 
@@ -225,11 +198,11 @@ class TestLightsOut(ClientsBaseTestCase):
 
             thread = threading.Thread(target=answer, daemon=True)
             thread.start()
-            self.switch("--enable", "kids")
+            self.when_lights_out("--enable", "kids")
             self.then_exit_code(1)
             assert "bad" in self.result.stderr
             assert "\x1b" not in self.result.stderr
-            self.switch()
+            self.when_lights_out()
             self.then_exit_code(0)
             assert "kids: ?[2J off" in self.result.stdout
             thread.join(timeout=5)

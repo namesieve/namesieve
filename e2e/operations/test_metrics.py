@@ -4,14 +4,11 @@ import json
 import re
 import signal
 import time
-import urllib.request
 from pathlib import Path
 
 import pytest
 
 from operations.operations_base_test_case import OperationsBaseTestCase
-from stubs.list_server import ListServer
-from stubs.pihole_server import StubPihole
 
 RECORDS = {("www.example.test", "A"): ["192.0.2.80"]}
 DASHBOARD = Path(__file__).parents[2] / "deploy/grafana/namesieve.json"
@@ -43,33 +40,8 @@ ip = "192.0.2.10"
 class TestMetrics(OperationsBaseTestCase):
     """The server counts and logs its queries."""
 
-    def serve(self, extra: str = "") -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port, extra))
-
-    def metrics(self) -> str:
-        """Read the metrics page of the server."""
-        line = next(x for x in self.server_log if x.startswith("metrics on "))
-        with urllib.request.urlopen(line.split()[-1], timeout=5) as reply:
-            return reply.read().decode()
-
-    def then_metric(self, line: str) -> None:
-        """Wait for a line of the metrics page."""
-        end = time.monotonic() + 5
-        while line not in self.metrics().splitlines():
-            assert time.monotonic() < end, self.metrics()
-            time.sleep(0.1)
-
-    def ask(self) -> None:
-        """Send one query for each result."""
-        for name in [
-            "ads.example.com",
-            "www.example.test",
-            "www.example.test",
-            "nas.home.example",
-        ]:
-            self.when_query(name)
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_queries(self) -> None:
         """Count queries by client, type and result.
@@ -125,12 +97,12 @@ class TestMetrics(OperationsBaseTestCase):
         When the server has read both and a reload fails
         Then the metrics page shows their state
         """
-        lists = ListServer("||ads.example.net^\n")
-        pihole = StubPihole()
-        url = lists.url
+        self.given_lists()
+        self.given_pihole()
+        url = self.lists.url
         self.serve(
             f'[[lists]]\nurl = "{url}"\ngroups = ["default"]\n'
-            f'[leases]\nsource = "pihole"\nurl = "{pihole.url}"\n'
+            f'[leases]\nsource = "pihole"\nurl = "{self.pihole.url}"\n'
         )
         self.then_metric(f'namesieve_list_entries{{list="{url}"}} 1')
         self.then_metric(f'namesieve_list_download_ok{{list="{url}"}} 1')
@@ -140,8 +112,6 @@ class TestMetrics(OperationsBaseTestCase):
         self.given_config("nonsense")
         self.server.send_signal(signal.SIGHUP)
         self.then_metric('namesieve_reloads_total{result="failed"} 1')
-        lists.stop()
-        pihole.stop()
 
     def test_query_log(self) -> None:
         """Log each query as JSON.

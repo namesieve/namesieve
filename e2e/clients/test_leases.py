@@ -6,65 +6,26 @@ import dns.reversename
 import pytest
 
 from clients.clients_base_test_case import ClientsBaseTestCase
-from stubs.pihole_server import StubPihole, make_certificates
+from stubs.pihole_server import ADULT, OTHER, leases_config
 
-ADULT = "02:00:00:00:00:01"
-OTHER = "02:00:00:00:00:02"
 RECORDS = {("ads.example.com", "A"): ["192.0.2.66"]}
-
-
-def config(url: str, upstream: int, interval: int, extra: str) -> str:
-    """Return a config that gets leases from Pi-hole."""
-    return f"""
-[dns]
-listen = ["127.0.0.1:0"]
-upstreams = ["127.0.0.1:{upstream}"]
-local_domain = "home.example"
-
-[downloads]
-directory = "cache"
-
-[leases]
-source = "pihole"
-url = "{url}"
-interval_seconds = {interval}
-{extra}
-
-[groups.default]
-[groups.adults]
-
-[[clients]]
-match = "{ADULT}"
-groups = ["adults"]
-
-[[lists]]
-path = "lists/abp.txt"
-groups = ["default"]
-"""
 
 
 class TestLeases(ClientsBaseTestCase):
     """The lease of a client selects its groups."""
 
+    records = RECORDS
+
     @pytest.fixture(autouse=True)
     def pihole_server(self):
         """Serve the Pi-hole API for each scenario."""
-        self.pihole = StubPihole()
-        yield
-        self.pihole.stop()
+        self.given_pihole()
 
-    def serve(self, interval: int = 3600, extra: str = "") -> None:
-        """Start an upstream and the server."""
-        if not self.upstream:
-            self.given_upstream(RECORDS)
-        text = config(self.pihole.url, self.upstream.port, interval, extra)
-        self.when_serving(text)
-
-    def then_group_is(self, group: str, source: str = "127.0.0.2") -> None:
-        """Check the group of a client by the reply to a listed name."""
-        self.when_query("ads.example.com", source=source)
-        address = {"adults": "192.0.2.66", "default": "0.0.0.0"}[group]
-        self.then_answers_are(address)
+    def config(
+        self, upstream: int, extra: str = "", interval: int = 3600
+    ) -> str:
+        """Return a config that gets leases from the Pi-hole."""
+        return leases_config(self.pihole.url, upstream, interval, extra)
 
     def test_group_from_lease(self) -> None:
         """Find the group of a client by its lease.
@@ -306,13 +267,6 @@ class TestLeases(ClientsBaseTestCase):
         time.sleep(2.5)
         assert copy.stat().st_mtime_ns == written
 
-    def given_https(self) -> None:
-        """Replace the API by one that has its own certificate."""
-        self.pihole.stop()
-        make_certificates(self.workdir)
-        self.pihole = StubPihole(self.workdir)
-        self.pihole.lease("127.0.0.2", ADULT)
-
     def test_https_with_own_certificate(self) -> None:
         """Read leases over HTTPS from an API with its own certificate.
 
@@ -360,7 +314,9 @@ class TestLeases(ClientsBaseTestCase):
         Then a warning tells to use HTTPS
         """
         extra = 'password_file = "password"'
-        self.given_config(config("http://pihole.example/api", 53, 30, extra))
+        self.given_config(
+            leases_config("http://pihole.example/api", 53, 30, extra)
+        )
         self.when_run("check", "config.toml")
         self.then_exit_code(0)
         self.then_error_has("warning: leases.url: the password goes")

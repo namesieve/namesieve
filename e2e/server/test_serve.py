@@ -47,10 +47,8 @@ ip = "192.0.2.10"
 class TestServe(ServerBaseTestCase):
     """The serve command answers DNS queries."""
 
-    def serve(self) -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port))
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_forward(self) -> None:
         """Forward a query that nothing blocks.
@@ -429,11 +427,6 @@ class TestServe(ServerBaseTestCase):
         text = config(self.upstream.port)
         self.when_serving(text.replace("[dns]\n", f"[dns]\n{extra}\n"))
         self.when_query("www.example.test")
-
-    def when_address_changes(self, after: float) -> None:
-        """Give the name a new address and wait."""
-        self.upstream.records[("www.example.test", "A")] = ["192.0.2.81"]
-        time.sleep(after)
 
     def test_expired_answer_and_refresh(self) -> None:
         """Answer from an expired entry and refresh it.

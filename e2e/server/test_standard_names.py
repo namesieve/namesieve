@@ -71,32 +71,6 @@ class TestStandardNames(ServerBaseTestCase):
         self.given_file("lists/hosts.txt", "0.0.0.0 tracker.example\n")
         self.when_serving(config(self.upstream.port, extra, forwards))
 
-    def ask(
-        self, name: str, kind: str = "A", *, rd: bool = True, do: bool = False
-    ) -> None:
-        """Send a UDP query, with or without the RD flag."""
-        query = dns.message.make_query(name, kind, want_dnssec=do)
-        if not rd:
-            query.flags &= ~dns.flags.RD
-        self.reply = dns.query.udp(
-            query, "127.0.0.1", port=self.ports[0], timeout=20
-        )
-
-    def then_soa_is_in_authority(self, ttl: int = 2) -> None:
-        """Check for a SOA record with a short TTL in the authority."""
-        found = [
-            rrset
-            for rrset in self.reply.authority
-            if rrset.rdtype == dns.rdatatype.SOA
-        ]
-        assert found, self.reply
-        assert found[0].ttl == ttl
-        assert found[0][0].minimum == ttl
-
-    def then_no_authority(self) -> None:
-        """Check that the authority section is empty."""
-        assert not self.reply.authority
-
     def test_name_with_records_below_exists(self) -> None:
         """Give no data, not NXDOMAIN, for a name that has names below it.
 

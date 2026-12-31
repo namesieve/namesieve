@@ -7,10 +7,6 @@ from cli.cli_base_test_case import CliBaseTestCase
 class TestExplain(CliBaseTestCase):
     """The explain command shows the decision for a domain."""
 
-    def explain(self, domain: str, *args: str) -> None:
-        """Run explain with config.toml."""
-        self.when_run("explain", domain, "--config", "config.toml", *args)
-
     def test_explain_blocked(self) -> None:
         """Block a subdomain of an ABP entry.
 

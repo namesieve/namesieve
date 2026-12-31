@@ -2,32 +2,25 @@
 
 import pytest
 
-from clients.test_leases import ADULT, OTHER, config
 from local_names.local_names_base_test_case import LocalNamesBaseTestCase
-from stubs.pihole_server import StubPihole
+from stubs.pihole_server import ADULT, OTHER, leases_config
 
 
 class TestPiholeRecords(LocalNamesBaseTestCase):
     """The names of the home come from the local DNS records of Pi-hole."""
 
+    records = {("out.example.net", "A"): ["192.0.2.77"]}
+
     @pytest.fixture(autouse=True)
     def pihole_server(self):
         """Serve the Pi-hole API for each scenario."""
-        self.pihole = StubPihole()
-        yield
-        self.pihole.stop()
+        self.given_pihole()
 
-    def serve(self, extra: str = "", interval: int = 3600) -> None:
-        """Start an upstream and the server."""
-        if not self.upstream:
-            self.given_upstream({("out.example.net", "A"): ["192.0.2.77"]})
-        port = self.upstream.port
-        self.when_serving(config(self.pihole.url, port, interval, extra))
-
-    def then_resolves(self, name: str, *values: str, kind: str = "A") -> None:
-        """Check the reply to one name."""
-        self.when_query(name, kind)
-        self.then_answers_are(*values)
+    def config(
+        self, upstream: int, extra: str = "", interval: int = 3600
+    ) -> str:
+        """Return a config that gets leases from the Pi-hole."""
+        return leases_config(self.pihole.url, upstream, interval, extra)
 
     def test_hosts(self) -> None:
         """Answer the names of `dns.hosts`.
@@ -214,7 +207,7 @@ class TestPiholeRecords(LocalNamesBaseTestCase):
             "192.0.2.12 x.lab.example",
         ]
         record = '[[records]]\nname = "nas.home.example"\nip = "192.0.2.1"\n'
-        self.given_config(config(self.pihole.url, 53, 30, record))
+        self.given_config(leases_config(self.pihole.url, 53, 30, record))
         self.given_file("names.txt", "")
         args = ("--pihole", self.pihole.url, "--config", "config.toml")
         self.when_run("compare", *args, "names.txt")
