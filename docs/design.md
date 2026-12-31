@@ -200,11 +200,12 @@ Each dependency is pinned by a hash. A name or version alone is not sufficient.
 | Rust crates | `Cargo.lock` checksum. Only crates from crates.io: no `git` sources, because they have no checksum. |
 | Python packages (tests) | `uv.lock` hashes |
 | Container images | `tag@sha256:digest`, in the `Makefile` |
+| GitHub actions | Commit hash, in `.github/workflows` |
 | Rust tools (`clippy`, `rustfmt`) | SHA-256 of each archive, in `scripts/ci/rust-tools.sha256` |
 
 - Builds and tests use the lock files as they are (`cargo --locked`, `uv sync --locked`).
 - A tool that is not in a lock file or an image does not run in a build.
-- Change a lock file only with `make lock`. Audit it for CVEs after each change.
+- Change a lock file only with `make lock`, or with a pull request of Dependabot (`.github/dependabot.yml`). Audit it for CVEs after each change.
 
 ## Lists
 
@@ -710,7 +711,7 @@ Acceptance: `compare` uses at least 1,000 names in all tiers. It has no differen
 - The names of the groups. A group of the config that Pi-hole does not have is a difference.
 - The decision of each set of groups for each name. It does not compare special domains, CNAME targets or lights out.
 
-CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`).
+CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`). On GitHub, a workflow runs only the unit tests (`make test`) for each pull request and each change of `main`.
 
 ## Milestones
 
