@@ -193,6 +193,8 @@ class ChildZone(SignedZone):
         self.key, self.dnskey = make_key(algorithm)
         # The parent forgot to sign the DS set, or an attacker changed it.
         self.ds_signed = True
+        # The key of the parent signs the addresses of this zone.
+        self.parent_signs = False
 
     def fill(self, reply: dns.message.Message, name: str, kind: str) -> None:
         """Put the records for a question in the reply."""
@@ -201,7 +203,8 @@ class ChildZone(SignedZone):
         owner, do = f"{name}.", bool(reply.request_do)
         if owner != self.apex:
             if kind == "A":
-                self._add(reply.answer, self._set(owner, "A", ADDRESS), do)
+                signer = self.parent if self.parent_signs else self
+                signer._add(reply.answer, self._set(owner, "A", ADDRESS), do)
             else:
                 self._deny(reply, owner, "A RRSIG NSEC", do)
         elif kind == "DS":
