@@ -545,7 +545,18 @@ RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures 
 - To find the zone, the validator sends one NS query for a name below the apex of the signer. It does not depend on the number of labels. CNAME, DS and NSEC records start one label higher, and need no query in most cases. This costs one more round trip to the upstream for a new name, and only with `dnssec = true`.
 - The reply of the NS query is not validated, so it is only a hint. The validated DS set decides. If the upstream fails for the NS query, the answer stays valid.
 
-For a new `hickory` release, move the change to it, or remove the fork if the release has the rule. Trivy checks the versions of the fork as those of `hickory`.
+Trivy checks the versions of the fork as those of `hickory`.
+
+For a new `hickory` release, first look if it has the rule. If it does not have the rule, move the change:
+
+1. In a clone of the fork, get the release tag from `hickory-dns/hickory-dns`. Make a new branch `namesieve-<major.minor>` from the tag. For a patch release, add the version to the name of the branch.
+2. Cherry-pick our commit. Run the tests of `crates/net`, with the tests of the rule in `crates/net/src/dnssec/handle_tests.rs`. Make sure that these tests fail without the change.
+3. Push the new branch. Do not delete or force-push the old branch: older versions of `namesieve` build from its commit.
+4. In `Cargo.toml`, set the new version of the `hickory` crates and the new `rev` in all lines of `[patch.crates-io]`. Run `make lock`.
+5. Make sure that each `hickory` crate in `Cargo.lock` has the fork as its `source`. If the version of the fork does not match, Cargo gives only a warning (`Patch ... was not used in the crate graph`) and uses the crate without the rule.
+6. Look at "Rules that `hickory` 0.26.4 does not have" and "Known limits" again, and change the version and the links in this section. Run `make ci`.
+
+If the release has the rule, remove `[patch.crates-io]` and this section, and run `make lock` and `make ci`. First run the tests of the rule from our commit against the release.
 
 ### Known limits
 
@@ -567,6 +578,10 @@ If two entries are for the same name, one that has not ended is sufficient. A CN
 Prometheus metrics on `metrics.listen` (off by default), at `/metrics`:
 
 - Queries by query type and result, and queries by client. The client count keeps the 256 clients that were active last.
+- Blocked queries by client (`namesieve_client_blocked_total`).
+- The name of each of these clients (`namesieve_client_info`), from a record, a reservation or a lease, without `dns.local_domain`. A client without a name has its address as the name.
+- Queries by protocol (`udp`, `tcp`, `tls`) and by the IP version of the client (`namesieve_transport_queries_total`).
+- The version and the commit (`namesieve_build_info`), and the start time (`namesieve_start_time_seconds`).
 - Blocks by list or rule group.
 - Latency for cached and forwarded queries.
 - Cache hits, misses and entries.
@@ -580,7 +595,7 @@ Prometheus metrics on `metrics.listen` (off by default), at `/metrics`:
 
 The name of a list in the metrics, the logs and `explain` is `lists.name`. The default is the path, or the URL without the user, the password and the query. If a `@` comes after the first `/`, `?` or `#` of the URL, the name is `list 1`, with the number of the list: the text can be a password that is not percent-encoded. If two lists have the same name, the number of the list follows it. A secret in the path of a URL is shown, so give such a list a `name`. A config error does not show the URL of a list. A URL in the place of a group, an upstream or an address can show.
 
-Domain names are never metric labels. A JSON query log on standard output has the time, client, domain, type, result and reason. Loki can collect it. The lines are written together, at most about 50 ms after the first one, so that the log does not delay the replies. `log.queries = false` disables the log, and removes the queried names from the warnings. If the reader is slow, lines are dropped and counted, so that a query does not wait.
+The names that clients ask for are never metric labels. The names of the clients are labels, so the metrics show the devices of the home. A JSON query log on standard output has the time, client, domain, type, result and reason. Loki can collect it. The lines are written together, at most about 50 ms after the first one, so that the log does not delay the replies. `log.queries = false` disables the log, and removes the queried names from the warnings. If the reader is slow, lines are dropped and counted, so that a query does not wait.
 
 The warnings on standard error have the same protection. `namesieve_log_dropped_total` counts the dropped lines of both. A warning that queries can cause again and again has a limit for each kind: 10 lines at once, then one line in 6 seconds. That line gives the number of the warnings that are not in the log.
 

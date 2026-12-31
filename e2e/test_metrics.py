@@ -102,6 +102,72 @@ class TestMetrics(E2ETestCase):
         assert "example.com" not in self.metrics()
         assert "example.test" not in self.metrics()
 
+    def test_blocked_by_client(self) -> None:
+        """Count the blocked queries of each client.
+
+        Given a running server
+        When two clients ask and one of them asks for a blocked name
+        Then the metrics page has the blocked queries of each client
+        """
+        self.serve()
+        self.when_query("ads.example.com")
+        self.when_query("www.example.test", source="127.0.0.2")
+        blocked = "namesieve_client_blocked_total"
+        self.then_metric(f'{blocked}{{client="127.0.0.1"}} 1')
+        self.then_metric(f'{blocked}{{client="127.0.0.2"}} 0')
+
+    def test_transports(self) -> None:
+        """Count queries by protocol and IP version.
+
+        Given a running server
+        When a client asks over UDP and over TCP
+        Then the metrics page counts each protocol
+        """
+        self.serve()
+        self.when_query("nas.home.example")
+        self.when_query("nas.home.example", tcp=True)
+        for protocol in ["udp", "tcp"]:
+            self.then_metric(
+                "namesieve_transport_queries_total"
+                f'{{protocol="{protocol}",family="ipv4"}} 1'
+            )
+
+    def test_client_names(self) -> None:
+        """Show the names of the clients.
+
+        Given a client with a lease and a client without one
+        When both send a query
+        Then the metrics page has the name of the first client
+        And the address of the second client as its name
+        """
+        pihole = StubPihole()
+        pihole.lease("127.0.0.2", "02:00:00:00:00:02", "Desk")
+        self.serve(f'[leases]\nsource = "pihole"\nurl = "{pihole.url}"\n')
+        self.when_query("nas.home.example", source="127.0.0.2")
+        self.when_query("nas.home.example", source="127.0.0.3")
+        info = "namesieve_client_info"
+        self.then_metric(f'{info}{{client="127.0.0.2",name="desk"}} 1')
+        self.then_metric(f'{info}{{client="127.0.0.3",name="127.0.0.3"}} 1')
+        pihole.stop()
+
+    def test_build(self) -> None:
+        """Show the version and the start time.
+
+        Given a running server
+        When the metrics page is read
+        Then it has the version, the commit and the start time
+        """
+        self.serve()
+        page = self.metrics()
+        assert re.search(
+            r'^namesieve_build_info\{version="[^"]+",commit="[^"]+"\} 1$',
+            page,
+            re.MULTILINE,
+        )
+        start = re.search(r"^namesieve_start_time_seconds (\d+)$", page, re.M)
+        assert start
+        assert 0 <= time.time() - int(start[1]) < 60
+
     def test_expired_hits(self) -> None:
         """Count the hits that had expired.
 
