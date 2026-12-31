@@ -1,6 +1,6 @@
 #!/bin/sh
 # Format, lint and test. Runs in the Rust container, locally (make ci).
-# Usage: rust-checks.sh [fmt|lint|test|build|bin]...   Default: fmt lint test.
+# Usage: rust-checks.sh [fmt|lint|test|build|bin|audit]...   Default: fmt lint test.
 set -eu
 export CARGO_HOME="${CARGO_HOME_DIR:-$PWD/.cargo-home}"
 export CARGO_TERM_COLOR=never
@@ -27,6 +27,28 @@ install_tool() {
     rm -rf "$unpacked"
 }
 
+# Fail on a vulnerable, unsound or yanked crate. An unmaintained crate gives only a warning.
+audit() {
+    name="cargo-audit-$(rustc -vV | sed -n 's/^host: //p')-v0.23.0"
+    cache="$PWD/.cache/rust-tools"
+    mkdir -p "$cache"
+    [ -f "$cache/$name.tgz" ] ||
+        curl -sSfL --max-time 300 -o "$cache/$name.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$name.tgz"
+    (cd "$cache" && grep "  $name.tgz\$" "$PWD/../../scripts/ci/rust-tools.sha256" | sha256sum --check --quiet --strict -)
+    unpacked=$(mktemp -d)
+    tar -xzf "$cache/$name.tgz" -C "$unpacked"
+    # cargo-audit skips crates from git. Audit our fork of hickory as the crates.io release with the same version.
+    sed 's|^source = "git+https://github.com/namesieve/hickory-dns?.*"$|source = "registry+https://github.com/rust-lang/crates.io-index"|' \
+        Cargo.lock >"$unpacked/Cargo.lock"
+    if grep -q '^source = "git+' "$unpacked/Cargo.lock"; then
+        echo "audit: Cargo.lock has a git source that the audit does not cover" >&2
+        return 1
+    fi
+    "$unpacked/$name/cargo-audit" audit --deny unsound --deny yanked --file "$unpacked/Cargo.lock"
+    rm -rf "$unpacked"
+}
+
 for step in "$@"; do
     case "$step" in
     fmt | fix)
@@ -41,6 +63,7 @@ for step in "$@"; do
     bench) cargo test --workspace --locked --release -- --ignored --nocapture ;;
     build) cargo build --workspace --locked --release ;;
     bin) cargo build --workspace --locked ;;
+    audit) audit ;;
     # Change only what a dependency change needs. `cargo update -p` upgrades one crate.
     lock) cargo update --workspace ;;
     *)

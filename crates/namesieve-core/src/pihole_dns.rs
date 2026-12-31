@@ -97,7 +97,7 @@ impl PiholeRecords {
                 fields.pop();
             }
             let given = fields.pop().and_then(|target| domain::normalize(target).ok());
-            let target = given.clone().map(&long);
+            let target = given.clone().map(long);
             let (Some(target), false) = (target, fields.is_empty()) else {
                 records.ignore(line);
                 continue;

@@ -201,11 +201,12 @@ Each dependency is pinned by a hash. A name or version alone is not sufficient.
 | Python packages (tests) | `uv.lock` hashes |
 | Container images | `tag@sha256:digest`, in the `Makefile` |
 | GitHub actions | Commit hash, in `.github/workflows` |
-| Rust tools (`clippy`, `rustfmt`) | SHA-256 of each archive, in `scripts/ci/rust-tools.sha256` |
+| Rust tools (`clippy`, `rustfmt`, `cargo-audit`) | SHA-256 of each archive, in `scripts/ci/rust-tools.sha256` |
 
 - Builds and tests use the lock files as they are (`cargo --locked`, `uv sync --locked`).
 - A tool that is not in a lock file or an image does not run in a build.
 - Change a lock file only with `make lock`, or with a pull request of Dependabot (`.github/dependabot.yml`). Audit it for CVEs after each change.
+- `make cargo-audit` checks `Cargo.lock` against the RustSec advisories. GitHub runs it for each pull request, each push to `main` and each day. It checks the `hickory` fork as the crates.io release with the same version.
 
 ## Lists
 
