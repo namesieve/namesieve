@@ -205,7 +205,7 @@ Each dependency is pinned by a hash. A name or version alone is not sufficient.
 
 - Builds and tests use the lock files as they are (`cargo --locked`, `uv sync --locked`).
 - A tool that is not in a lock file or an image does not run in a build.
-- Change a lock file only with `make lock`. Audit it for CVEs after each change.
+- Change a lock file only with `make lock`, or with a pull request of Dependabot (`.github/dependabot.yml`). Audit it for CVEs after each change.
 
 ## Lists
 
