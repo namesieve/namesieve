@@ -382,6 +382,20 @@ The server validates the answers of the upstream.
 - Then the reply is SERVFAIL if the zone has a DS record
 - And without a DS record it is the address without the AD flag
 
+### Accept a signature only from the zone that has the name.
+
+- Given a zone whose addresses have a good signature of the parent zone
+- When a client asks for a name in it
+- Then the reply is SERVFAIL if the zone has a DS record
+- And without a DS record it is the address without the AD flag
+
+### Find the zone of a name with one query.
+
+- Given a name that has 3 labels more than its zone
+- When a client asks for it
+- Then the reply has the AD flag
+- And the upstream got one NS query for the name and no other
+
 ### Do not use a SHA-1 digest next to a stronger one.
 
 - Given a zone with a right SHA-1 digest in its DS set

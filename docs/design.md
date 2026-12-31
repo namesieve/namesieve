@@ -537,6 +537,18 @@ RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures 
 - RFC 4509, section 3: a SHA-1 DS record does not count if the DS set has a stronger digest. If only a SHA-1 record proves the key, the zone gets SERVFAIL. A DS set with only SHA-1 records stays valid.
 - RFC 9905: a zone whose DS records are only for RSASHA1 or RSASHA1-NSEC3-SHA1 (algorithms 5 and 7) is not secure, and also the zones below it. The answers have no AD flag, also if the signatures are wrong. `namesieve` validates the DS set before it accepts wrong data for this reason. It remembers at most 1024 such zones. If a zone also has another algorithm, an answer that only an RSASHA1 signature proves is accepted, without the AD flag.
 
+### Our fork of `hickory`
+
+`Cargo.toml` uses [our fork](https://github.com/namesieve/hickory-dns/tree/namesieve-0.26) of `hickory` 0.26.4, fixed to one commit. The fork has the license of `hickory` (MIT or Apache 2.0) and one change:
+
+- RFC 4035, section 5.3.1: the signer of a record set must be the zone that contains it. `hickory` accepted each zone above the name, so the key of a parent zone could sign a name below a delegation. Now such an answer gets SERVFAIL, or has no AD flag if the zone of the name is not secure.
+- To find the zone, the validator sends one NS query for a name below the apex of the signer. It does not depend on the number of labels. CNAME, DS and NSEC records start one label higher, and need no query in most cases. This costs one more round trip to the upstream for a new name, and only with `dnssec = true`.
+- The reply of the NS query is not validated, so it is only a hint. The validated DS set decides. If the upstream fails for the NS query, the answer stays valid.
+
+For a new `hickory` release, move the change to it, or remove the fork if the release has the rule. Trivy checks the versions of the fork as those of `hickory`.
+
+### Known limits
+
 Known limit: `hickory` 0.26.4 does not support the signature algorithm ED448 (algorithm 16, RFC 9904 asks validators to support it). A zone that has only ED448 keys is treated as not signed: its answers are valid and have no AD flag. This is correct for an algorithm that is not known. Add a test and remove this limit when `hickory` supports the algorithm.
 
 Known defect: a correct wildcard answer from a zone that uses NSEC gets SERVFAIL. The fix is in `hickory` ([PR #4055](https://github.com/hickory-dns/hickory-dns/pull/4055), merged 2026-11-06), but not in version 0.26.4. Upgrade when a release has it, then remove the expected-failure marks in `e2e/test_dnssec.py`.

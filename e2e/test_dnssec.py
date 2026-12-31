@@ -354,6 +354,38 @@ class TestDnssec(E2ETestCase):
         self.then_answers_are(*([] if secure else [ADDRESS]))
         self.then_authentic(False)
 
+    @pytest.mark.parametrize("secure", [False, True])
+    def test_signature_of_the_parent_zone(self, secure: bool) -> None:
+        """Accept a signature only from the zone that has the name.
+
+        Given a zone whose addresses have a good signature of the parent zone
+        When a client asks for a name in it
+        Then the reply is SERVFAIL if the zone has a DS record
+        And without a DS record it is the address without the AD flag
+        """
+        digests = ("SHA256",) if secure else ()
+        self.serve_child("child", digests=digests).parent_signs = True
+        self.when_query("www.child.signed.test", ad=True)
+        self.then_code_is("SERVFAIL" if secure else "NOERROR")
+        self.then_answers_are(*([] if secure else [ADDRESS]))
+        self.then_authentic(False)
+
+    def test_name_with_many_labels(self) -> None:
+        """Find the zone of a name with one query.
+
+        Given a name that has 3 labels more than its zone
+        When a client asks for it
+        Then the reply has the AD flag
+        And the upstream got one NS query for the name and no other
+        """
+        self.serve_child("child")
+        self.when_query("a.b.c.child.signed.test", ad=True)
+        self.then_answers_are(ADDRESS)
+        self.then_authentic(True)
+        # The UDP reply is truncated, so each query comes again on TCP.
+        self.then_upstream_count("a.b.c.child.signed.test", "NS", 2)
+        self.then_upstream_count("b.c.child.signed.test", "NS", 0)
+
     @pytest.mark.parametrize("ttl", [300, 0])
     @pytest.mark.parametrize(
         "digests, wrong, code",
