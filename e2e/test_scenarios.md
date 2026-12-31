@@ -1302,6 +1302,31 @@ The server counts and logs its queries.
 - Then the metrics page counts each result
 - And it has no domain name
 
+### Count the blocked queries of each client.
+
+- Given a running server
+- When two clients ask and one of them asks for a blocked name
+- Then the metrics page has the blocked queries of each client
+
+### Count queries by protocol and IP version.
+
+- Given a running server
+- When a client asks over UDP and over TCP
+- Then the metrics page counts each protocol
+
+### Show the names of the clients.
+
+- Given a client with a lease and a client without one
+- When both send a query
+- Then the metrics page has the name of the first client
+- And the address of the second client as its name
+
+### Show the version and the start time.
+
+- Given a running server
+- When the metrics page is read
+- Then it has the version, the commit and the start time
+
 ### Count the hits that had expired.
 
 - Given an answer in the cache

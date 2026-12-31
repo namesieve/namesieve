@@ -89,6 +89,8 @@ pub struct Keys {
 #[derive(Clone, Copy)]
 struct Flags {
     udp: bool,
+    /// The protocol for the metrics.
+    protocol: &'static str,
     checking_disabled: bool,
     dnssec_ok: bool,
     /// The RD flag. Without it, only local data and the cache answer.
@@ -172,6 +174,16 @@ impl Handler {
         self.cache.len()
     }
 
+    /// The name of a client from a record, a reservation or a lease, without the local domain.
+    pub fn client_name(&self, client: IpAddr) -> Option<String> {
+        let reverse = domain::reverse_name(client);
+        let leases = self.leases.map();
+        let name = self.config.local_pointer(&reverse).or_else(|| leases.pointer(&reverse))?;
+        let short =
+            self.config.local_domain().and_then(|domain| name.strip_suffix(domain)?.strip_suffix('.'));
+        Some(short.unwrap_or(name).to_owned())
+    }
+
     /// Resolve, then count and log the query.
     async fn answer(&self, query: &Query, client: IpAddr, flags: Flags) -> Reply {
         let started = Instant::now();
@@ -188,7 +200,7 @@ impl Handler {
             "forwarded" | "failed" => metrics::answered("upstream", started),
             _ => {}
         }
-        metrics::query(client, kind, reply.result);
+        metrics::query(client, flags.protocol, kind, reply.result);
         if self.config.query_log() {
             let Reply { result, reason, .. } = &reply;
             querylog::write(&querylog::Query { client, name: &name, kind, result, reason });
@@ -671,6 +683,15 @@ fn type_name(kind: RecordType) -> &'static str {
     }
 }
 
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Udp => "udp",
+        Protocol::Tcp => "tcp",
+        Protocol::Tls => "tls",
+        _ => "other",
+    }
+}
+
 /// The name in the form that the lists use.
 fn list_name(name: &Name) -> String {
     // hickory escapes a hyphen at the start of a label. The lists have such names, without an escape.
@@ -825,6 +846,7 @@ impl RequestHandler for Handler {
                     let client = request.src().ip().to_canonical();
                     let flags = Flags {
                         udp: request.protocol() == Protocol::Udp,
+                        protocol: protocol_name(request.protocol()),
                         checking_disabled: request.metadata.checking_disabled,
                         dnssec_ok: request.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok),
                         recursion_desired: request.metadata.recursion_desired,
