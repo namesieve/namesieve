@@ -69,6 +69,8 @@ impl Neighbors {
         if !is_due {
             return mac;
         }
+        // Also keep the gap if the query ends during the read.
+        self.known().read = Some(Instant::now());
         let table = tokio::task::spawn_blocking(read_table).await.unwrap_or_else(|e| Err(e.into()));
         self.known().replace(table, Instant::now());
         self.look_up(&client).0
@@ -210,7 +212,7 @@ fn parse(mut bytes: &[u8], table: &mut Vec<Entry>) -> Result<bool> {
         }
         bytes = rest;
     }
-    Ok(false)
+    if bytes.is_empty() { Ok(false) } else { Err(ErrorKind::InvalidData.into()) }
 }
 
 /// The type, the flags and the body of the first message, and the bytes after it.
@@ -319,13 +321,16 @@ mod tests {
     }
 
     #[test]
-    fn data_that_is_cut_does_not_stop_the_server() {
-        let bytes = neighbor(ip(1), &ONE);
-        for size in 0..bytes.len() {
+    fn data_that_is_cut_is_an_error() {
+        let done = reply(libc::NLMSG_DONE as u16, &[0; 4]);
+        let bytes = neighbor(ip(1), &TWO);
+        for size in 1..bytes.len() {
+            // The part that is cut can hide a second device of the address.
             let mut table = Vec::new();
-            assert!(!parse(&bytes[..size], &mut table).unwrap());
-            assert!(table.is_empty());
+            let part = [neighbor(ip(1), &ONE), bytes[..size].to_vec()].concat();
+            assert_eq!(parse(&part, &mut table).unwrap_err().kind(), ErrorKind::InvalidData, "{size}");
         }
+        assert!(parse(&[bytes, done].concat(), &mut Vec::new()).unwrap());
         // An item with a size of zero.
         let empty = reply(libc::RTM_NEWNEIGH, &[0; NEIGHBOR + 8]);
         assert!(!parse(&empty, &mut Vec::new()).unwrap());
