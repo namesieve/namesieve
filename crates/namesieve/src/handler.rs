@@ -215,8 +215,10 @@ impl Handler {
     async fn resolve(&self, query: &Query, name: &str, client: IpAddr, flags: Flags) -> Reply {
         let leases = self.leases.map();
         let clients = self.config.clients();
-        let neighbor = || clients.needs_mac(client).then(|| NEIGHBORS.mac(client)).flatten();
-        let mac = leases.mac(client).or_else(neighbor);
+        let mut mac = leases.mac(client);
+        if mac.is_none() && clients.needs_mac(client) {
+            mac = NEIGHBORS.mac(client).await;
+        }
         if mac.is_none() {
             self.leases.read_early();
         }

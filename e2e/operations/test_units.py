@@ -22,6 +22,7 @@ EXCEPTIONS = {
     "ExecStart",
     "ExecReload",
     "Type",
+    "RestrictAddressFamilies",
     "StateDirectory",
     "StateDirectoryMode",
     "UMask",
@@ -64,5 +65,8 @@ class TestUnits(OperationsBaseTestCase):
         ]
         assert missing == []
         assert updater["SystemCallFilter"] == ["@system-service"]
+        # Only the server reads the neighbor table.
+        families = updater["RestrictAddressFamilies"]
+        assert families == ["AF_INET AF_INET6 AF_UNIX"]
         assert updater["ProtectProc"] == ["invisible"]
         assert updater["ProcSubset"] == ["pid"]

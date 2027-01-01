@@ -6,8 +6,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 /// Shortest time between two reads that unknown clients cause.
 const GAP: Duration = Duration::from_millis(100);
@@ -41,16 +41,22 @@ struct Known {
 
 impl Neighbors {
     /// The MAC address of an IPv6 client on a network of this host.
-    pub fn mac(&self, client: IpAddr) -> Option<MacAddr> {
-        let IpAddr::V6(client) = client else { return None };
-        if client.is_loopback() {
-            return None;
-        }
-        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    ///
+    /// A client waits while another one causes a read, so that its first query gets the correct group.
+    /// The wait stops no other task.
+    pub async fn mac(&self, client: IpAddr) -> Option<MacAddr> {
+        let client = address(client)?;
+        let mut known = self.0.lock().await;
         let now = Instant::now();
         if known.is_due(&client, now) {
             known.read = Some(now);
-            match read_table() {
+            let read = tokio::time::timeout(TIMEOUT, tokio::task::spawn_blocking(read_table));
+            let table = match read.await {
+                Ok(Ok(table)) => table,
+                Ok(Err(stopped)) => Err(stopped.into()),
+                Err(late) => Err(late.into()),
+            };
+            match table {
                 Ok(table) => {
                     known.update(&table, now);
                     known.failed = false;
@@ -65,6 +71,23 @@ impl Neighbors {
             }
         }
         known.mac(&client, now)
+    }
+}
+
+/// The MAC address of an IPv6 client, for a command that does not serve.
+pub fn find(client: IpAddr) -> Option<MacAddr> {
+    let client = address(client)?;
+    let now = Instant::now();
+    let mut known = Known::default();
+    known.update(&read_table().ok()?, now);
+    known.mac(&client, now)
+}
+
+/// The address that the table can have.
+fn address(client: IpAddr) -> Option<Ipv6Addr> {
+    match client {
+        IpAddr::V6(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
     }
 }
 
@@ -254,6 +277,14 @@ mod tests {
     #[test]
     fn the_kernel_answers_the_request() {
         read_table().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_the_table_does_not_have_gets_no_mac_address() {
+        let neighbors = Neighbors::default();
+        assert_eq!(neighbors.mac(ip(1).into()).await, None);
+        let known = neighbors.0.lock().await;
+        assert!(known.read.is_some() && !known.failed);
     }
 
     #[test]

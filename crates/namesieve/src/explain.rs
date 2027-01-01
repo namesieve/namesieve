@@ -1,6 +1,6 @@
 //! The `explain` command.
 
-use crate::neighbors::Neighbors;
+use crate::neighbors;
 use clap::ValueEnum;
 use namesieve_core::client::ClientId;
 use namesieve_core::config::{Config, Matcher};
@@ -40,7 +40,7 @@ pub fn run(name: &str, config: &Path, client: Option<&str>, query_type: Type) ->
     let loaded = Arc::new(crate::load_config(config)?);
     // As in `serve`: the last leases that it read give the MAC address, then the neighbor table.
     if let Some(ip) = id.ip {
-        let neighbor = || loaded.clients().needs_mac(ip).then(|| Neighbors::default().mac(ip)).flatten();
+        let neighbor = || loaded.clients().needs_mac(ip).then(|| neighbors::find(ip)).flatten();
         id.mac = crate::leases::Watch::copies(&loaded, config).mac(ip).or_else(neighbor);
     }
     let index = crate::lists::load(&loaded, config)?;
