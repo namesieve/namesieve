@@ -216,11 +216,12 @@ impl Handler {
         let leases = self.leases.map();
         let clients = self.config.clients();
         let mut mac = leases.mac(client);
-        if mac.is_none() && clients.needs_mac(client) {
-            mac = NEIGHBORS.mac(client).await;
-        }
         if mac.is_none() {
+            // Also for a client that the neighbor table has: a new lease can give its name.
             self.leases.read_early();
+            if clients.needs_mac(client) {
+                mac = NEIGHBORS.mac(client).await;
+            }
         }
         if let Some(zone) = &self.keys.zone
             && query.name() == zone.apex()

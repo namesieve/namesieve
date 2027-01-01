@@ -40,8 +40,9 @@ pub struct Neighbors {
 
 #[derive(Default)]
 struct Known {
-    /// Each device, and when the table had it for the last time.
-    devices: HashMap<Ipv6Addr, (MacAddr, Instant)>,
+    /// The device of each address, and when the table had it for the last time.
+    /// An address of two devices has no MAC address.
+    devices: HashMap<Ipv6Addr, (Option<MacAddr>, Instant)>,
     read: Option<Instant>,
     failed: bool,
 }
@@ -107,7 +108,7 @@ fn address(client: IpAddr) -> Option<Ipv6Addr> {
 impl Known {
     fn mac(&self, client: &Ipv6Addr, now: Instant) -> Option<MacAddr> {
         let (mac, seen) = self.devices.get(client)?;
-        (now.duration_since(*seen) <= KEEP).then_some(*mac)
+        mac.filter(|_| now.duration_since(*seen) <= KEEP)
     }
 
     fn is_due(&self, client: &Ipv6Addr, now: Instant) -> bool {
@@ -136,11 +137,16 @@ impl Known {
                 *same = None;
             }
         }
-        self.devices.retain(|ip, (_, seen)| !found.contains_key(ip) && now.duration_since(*seen) <= KEEP);
+        self.devices.retain(|_, (_, seen)| now.duration_since(*seen) <= KEEP);
         if self.devices.len() > MOST {
             self.devices.clear();
         }
-        self.devices.extend(found.into_iter().filter_map(|(ip, mac)| Some((ip, (mac?, now)))));
+        for (ip, mac) in found {
+            // The host can forget one of two devices before the other.
+            if mac.is_none() || !matches!(self.devices.get(&ip), Some((None, _))) {
+                self.devices.insert(ip, (mac, now));
+            }
+        }
     }
 }
 
@@ -400,8 +406,18 @@ mod tests {
         let mut known = known(&[(ip(1), ONE.into())], now);
         known.update(&[(ip(1), ONE.into()), (ip(1), TWO.into()), (ip(1), ONE.into())], now);
         assert_eq!(known.mac(&ip(1), now), None);
-        // The same device on two interfaces.
-        known.update(&[(ip(1), ONE.into()), (ip(1), ONE.into())], now);
+        // The host forgets one of them.
+        known.update(&[(ip(1), ONE.into())], now + KEEP);
+        assert_eq!(known.mac(&ip(1), now + KEEP), None);
+        let later = now + KEEP + GAP;
+        known.update(&[(ip(1), ONE.into())], later);
+        assert_eq!(known.mac(&ip(1), later), Some(ONE.into()));
+    }
+
+    #[test]
+    fn a_device_can_be_on_two_interfaces() {
+        let now = Instant::now();
+        let known = known(&[(ip(1), ONE.into()), (ip(1), ONE.into())], now);
         assert_eq!(known.mac(&ip(1), now), Some(ONE.into()));
     }
 

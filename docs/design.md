@@ -287,7 +287,7 @@ A DHCPv4 lease has no IPv6 address, and a device selects its IPv6 addresses itse
 - It reads the table only if the config has a MAC address, and no IP address or subnet entry matches the client.
 - The kernel gives the full table (`RTM_GETNEIGH`). An unknown client causes a read, but at most one each 0.1 seconds. A known client causes a read after 5 seconds. One read has a limit of 0.1 seconds. Only the client that causes it and other unknown IPv6 clients wait for it.
 - The host forgets a quiet device. `namesieve` keeps the device for 10 minutes after the table had it for the last time. A new entry for the address replaces the old one at once.
-- If an address has two MAC addresses, the device is not known. Two networks can have the same link-local address.
+- If an address has two MAC addresses, the device is not known. This stays for 10 minutes after the last read that had both. Two networks can have the same link-local address.
 - If the read fails or is not complete, there is one warning, and the devices that are known stay. The systemd unit must permit `AF_NETLINK`.
 - `explain` reads the table of the host on which it runs.
 
