@@ -80,12 +80,14 @@ With `[update]`, [`namesieve-update.timer`](deploy/systemd/namesieve-update.time
 
 ## Releases
 
-There are no public releases yet. Build from source (see "Build and test"). A release has these programs for Debian 13 or later:
+The [releases](https://github.com/namesieve/namesieve/releases) have these programs for Debian 13 or later:
 
 | File | Computer |
 |---|---|
 | `namesieve-<version>-x86_64-linux-gnu` | 64-bit Intel and AMD |
 | `namesieve-<version>-aarch64-linux-gnu` | 64-bit ARM, for example a Raspberry Pi 4. |
+
+A release also has the systemd unit and `namesieve-<version>-licenses.tar.gz`, with the licenses of the dependencies.
 
 ### On a Raspberry Pi 4
 
@@ -125,7 +127,8 @@ Each tool runs in a container. You need Docker and `make`.
 | `make fmt`, `make lint` | Format and lint the Rust code |
 | `make bench` | Index benchmark with two million entries |
 | `make build` | Release binary |
-| `make release` | The program of a release for your computer and the systemd unit in `dist/`, without a signature |
+| `make release` | The files of a release for your computer in `dist/`, without a signature |
+| `make e2e-release` | End-to-end scenarios with the program in `dist/` |
 | `make lock` | Update `Cargo.lock` |
 | `make cargo-audit` | Check `Cargo.lock` for known advisories |
 

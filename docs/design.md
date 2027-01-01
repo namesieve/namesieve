@@ -618,27 +618,26 @@ The Grafana dashboard is `deploy/grafana/namesieve.json`.
 
 ## Releases
 
-CI builds, signs and publishes a release after each merge to `main` that changes code (`scripts/ci/release.sh`). The files are on GitHub. There are no public releases yet.
+The owner starts a release by hand on `main` (`.github/workflows/release.yml`). GitHub builds and tests it, waits for the approval of the owner, then signs and publishes it (`scripts/ci/release.sh`).
 
 | Item | Value |
 |---|---|
-| Version | `<major>.<minor>` from `Cargo.toml`, then the number of merges on `main`. It goes up with each merge. A documents-only merge skips a number. |
-| Files | The binaries for `x86_64` and `aarch64`, the systemd unit, `SHA256SUMS` and `SHA256SUMS.sig` |
+| Version | `<major>.<minor>` from `Cargo.toml`, then the number of merges on `main`. It goes up with each merge, so releases skip numbers. |
+| Files | The programs for `x86_64` and `aarch64`, the systemd unit, the licenses, `SHA256SUMS` and `SHA256SUMS.sig` |
+| Licenses | The license and notice files of each crate and of the Rust library. A crate without such a file stops the build. |
 | Signature | ML-DSA-87 (post-quantum) on `SHA256SUMS`. The version is in each file name, so the signature of an old release does not fit a new version. |
-| Private key | In the secret store of the CI. It is not in this repo. |
+| Private key | A secret of the GitHub environment `release`. It is not in this repo. |
 | Public key | `deploy/release.pub.pem`. Take it from this repo, not from a release. |
-| Kept releases | The newest 10, and all of the last 7 days |
+| Kept releases | All. The tags are protected, and a published release cannot change. |
 
-- A release is a draft until it has all files. A build that runs again does not change a release.
-- Each binary is built and tested on a computer of its own type. There is no cross compiler and no emulator. The binaries have no settings for one CPU.
-- The unit tests use a debug build. On a computer of the second type, the end-to-end tests use the binary of the release. If one fails, there is no release.
-- A build node runs code of dependencies, and it can have other work. So it gets no key and no token: it gets the source, and returns one file. The publish stage takes only the `aarch64` binary from it, by its exact name. A person who controls the node can change this binary before the signature, but not the `x86_64` binary. The workspace and `/tmp` are empty at the start of each stage.
-- A documents-only merge makes no release, if all code before it has one.
-- Only the publish stage of `main` gets the key. That stage has its own container. It copies its script, the public key, the version and the commit before other stages run, because these run code of dependencies in the shared workspace. It takes only the files of the release from there.
-- The signature shows that the CI built the files. It does not protect against a bad dependency: this can change the binary before the signature. The containers of a build share one pod, so the separation is not complete.
-- The scan of the full history for secrets also runs before the merge.
-- This does not protect against a person who can push a branch: a changed CI definition can ask the CI for the key. Only trusted people can push.
-- The signature protects against changed files on GitHub and against a stolen GitHub token.
+- A release is a draft until it has all files.
+- Each program is built and tested on a computer of its own type. There is no cross compiler and no emulator. The programs have no settings for one CPU.
+- The unit tests use a debug build. The end-to-end tests use the program of the release. If one fails, there is no release.
+- The build jobs run code of dependencies. They get no key, and a token that can only read. The publish job runs on a different computer, and runs no code of a dependency. It takes only the files of the release from the build jobs, by their exact names.
+- Only a run on `main` can use the environment, and each run needs the approval of the owner. A pull request that changes the release files runs only the build jobs.
+- The signature shows that the workflow built the files. It does not protect against a bad dependency: this can change the program before the signature.
+- The signature protects against changed files on GitHub and against a stolen GitHub token that cannot approve a release.
+- The versions up to 0.1.75 have a different public key. To update from them, set `update.public_key` to the new key.
 
 ## Updates
 
@@ -673,9 +672,8 @@ If the two programs are not the same at the start, a power loss stopped an updat
 
 - Set one of the two. A directory needs no token and no access to GitHub.
 - The writer of the directory needs no trust: the updater makes the same checks for the signature, the checksum and the version. A bad writer can only stop or delay the updates.
-- Write `SHA256SUMS.sig` last (`scripts/ci/release.sh deliver`). Without this file, there is no release.
+- Write `SHA256SUMS.sig` last. Without this file, there is no release.
 - With `namesieve-update.path`, the updater starts at once when this file arrives. The timer continues to run, for an update that must wait and after a power loss.
-- After the build of a release, CI can deliver the signed files to the directory of the updater (`scripts/ci/release.sh deliver`, `DELIVERY_DIR`). The default is `/var/lib/namesieve-release`.
 - An empty directory is a good run, so the metrics do not show a delivery that stopped. A delivery that cannot finish fails.
 
 ### Order of the two instances
@@ -727,7 +725,7 @@ Acceptance: `compare` uses at least 1,000 names in all tiers. It has no differen
 - The names of the groups. A group of the config that Pi-hole does not have is a difference.
 - The decision of each set of groups for each name. It does not compare special domains, CNAME targets or lights out.
 
-CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`). On GitHub, workflows run the unit tests (`make test`), the end-to-end tests (`make e2e`) and `make cargo-audit` for each pull request and each change of `main`. They do not run the format check of the Rust code, `clippy` and the Trivy scan.
+CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`). On GitHub, workflows run the unit tests (`make test`), the end-to-end tests (`make e2e`) and `make cargo-audit` for each pull request and each change of `main`. The release workflow also builds and tests on both types of computer. The workflows do not run the format check of the Rust code, `clippy` and the Trivy scan.
 
 ## Milestones
 
