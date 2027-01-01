@@ -19,6 +19,8 @@ const KEEP: Duration = Duration::from_secs(600);
 const MOST: usize = 10_000;
 /// Longest wait for the kernel. It answers at once.
 const TIMEOUT: Duration = Duration::from_millis(100);
+/// Most reads for one table, if changes interrupt them.
+const TRIES: usize = 3;
 /// Size of the receive buffer. The kernel sends at most 32 KiB in one part.
 const BUFFER: usize = 65_536;
 /// Size of `nlmsghdr` and of `ndmsg` in `linux/netlink.h` and `linux/neighbour.h`.
@@ -121,6 +123,18 @@ impl Known {
 
 /// Ask the kernel for the IPv6 neighbor table. This needs no privilege.
 fn read_table() -> Result<Vec<Entry>> {
+    // A change of the table can interrupt a read.
+    let mut result = read_once();
+    for _ in 1..TRIES {
+        if !matches!(&result, Err(e) if e.kind() == ErrorKind::Interrupted) {
+            break;
+        }
+        result = read_once();
+    }
+    result
+}
+
+fn read_once() -> Result<Vec<Entry>> {
     let protocol = Protocol::from(libc::NETLINK_ROUTE);
     let mut socket = Socket::new(Domain::from(libc::AF_NETLINK), Type::RAW, Some(protocol))?;
     socket.set_read_timeout(Some(TIMEOUT))?;
@@ -152,12 +166,17 @@ fn request() -> Vec<u8> {
 }
 
 /// Add the devices of one part of the reply. Return true after the last part.
+/// A table that is not complete is an error, because it can hide that an address has two devices.
 fn parse(mut bytes: &[u8], table: &mut Vec<Entry>) -> Result<bool> {
-    while let Some((kind, body, rest)) = message(bytes) {
+    while let Some((kind, flags, body, rest)) = message(bytes) {
+        if i32::from(flags) & libc::NLM_F_DUMP_INTR != 0 {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let code = body.first_chunk().map_or(0, |code| i32::from_ne_bytes(*code));
         match i32::from(kind) {
-            libc::NLMSG_DONE => return Ok(true),
-            libc::NLMSG_ERROR => {
-                let code = body.first_chunk().map_or(0, |code| i32::from_ne_bytes(*code));
+            // The last message can also have an error.
+            libc::NLMSG_DONE if code >= 0 => return Ok(true),
+            libc::NLMSG_DONE | libc::NLMSG_ERROR => {
                 return Err(Error::from_raw_os_error(code.saturating_neg()));
             }
             _ if kind == libc::RTM_NEWNEIGH => table.extend(device(body)),
@@ -168,11 +187,12 @@ fn parse(mut bytes: &[u8], table: &mut Vec<Entry>) -> Result<bool> {
     Ok(false)
 }
 
-/// The type and the body of the first message, and the bytes after it.
-fn message(bytes: &[u8]) -> Option<(u16, &[u8], &[u8])> {
+/// The type, the flags and the body of the first message, and the bytes after it.
+fn message(bytes: &[u8]) -> Option<(u16, u16, &[u8], &[u8])> {
     let size = u32::from_ne_bytes(*bytes.first_chunk()?) as usize;
     let kind = u16::from_ne_bytes(*bytes.get(4..)?.first_chunk()?);
-    Some((kind, bytes.get(HEADER..size)?, after(bytes, size)))
+    let flags = u16::from_ne_bytes(*bytes.get(6..)?.first_chunk()?);
+    Some((kind, flags, bytes.get(HEADER..size)?, after(bytes, size)))
 }
 
 /// The device of one entry. The kernel gives no MAC address if the device did not answer.
@@ -256,9 +276,20 @@ mod tests {
 
     #[test]
     fn an_error_of_the_kernel_is_an_error() {
-        let bytes = reply(libc::NLMSG_ERROR as u16, &(-libc::EPERM).to_ne_bytes());
-        let error = parse(&bytes, &mut Vec::new()).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        for kind in [libc::NLMSG_ERROR, libc::NLMSG_DONE] {
+            let bytes = reply(kind as u16, &(-libc::EPERM).to_ne_bytes());
+            let error = parse(&bytes, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        }
+    }
+
+    #[test]
+    fn a_table_that_changes_during_the_read_is_an_error() {
+        for mut bytes in [neighbor(ip(1), &ONE), reply(libc::NLMSG_DONE as u16, &[0; 4])] {
+            bytes[6..8].copy_from_slice(&(libc::NLM_F_DUMP_INTR as u16).to_ne_bytes());
+            let error = parse(&bytes, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+        }
     }
 
     #[test]
