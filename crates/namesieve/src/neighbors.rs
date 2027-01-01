@@ -6,8 +6,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 /// Shortest time between two reads that unknown clients cause.
 const GAP: Duration = Duration::from_millis(100);
@@ -17,7 +17,7 @@ const REFRESH: Duration = Duration::from_secs(5);
 const KEEP: Duration = Duration::from_secs(600);
 /// Most devices that stay when the host forgets them.
 const MOST: usize = 10_000;
-/// Longest wait for the kernel. It answers at once.
+/// Longest time for all tries of a read. The kernel answers at once.
 const TIMEOUT: Duration = Duration::from_millis(100);
 /// Most reads for one table, if changes interrupt them.
 const TRIES: usize = 3;
@@ -31,7 +31,12 @@ type Entry = (Ipv6Addr, MacAddr);
 
 /// The devices that the host knows or knew.
 #[derive(Default)]
-pub struct Neighbors(Mutex<Known>);
+pub struct Neighbors {
+    /// Nothing waits with this lock.
+    known: Mutex<Known>,
+    /// Only one client at a time reads the table.
+    turn: tokio::sync::Mutex<()>,
+}
 
 #[derive(Default)]
 struct Known {
@@ -44,35 +49,39 @@ struct Known {
 impl Neighbors {
     /// The MAC address of an IPv6 client on a network of this host.
     ///
-    /// A client waits while another one causes a read, so that its first query gets the correct group.
-    /// The wait stops no other task.
+    /// An unknown client waits for a read, so that its first query gets the correct group. A known
+    /// client does not wait for the read of another one.
     pub async fn mac(&self, client: IpAddr) -> Option<MacAddr> {
         let client = address(client)?;
-        let mut known = self.0.lock().await;
-        let now = Instant::now();
-        if known.is_due(&client, now) {
-            known.read = Some(now);
-            let read = tokio::time::timeout(TIMEOUT, tokio::task::spawn_blocking(read_table));
-            let table = match read.await {
-                Ok(Ok(table)) => table,
-                Ok(Err(stopped)) => Err(stopped.into()),
-                Err(late) => Err(late.into()),
-            };
-            match table {
-                Ok(table) => {
-                    known.update(&table, now);
-                    known.failed = false;
-                }
-                Err(e) => {
-                    // Log a failure one time, not at each read.
-                    if !known.failed {
-                        log::write(format!("warning: cannot read the neighbor table: {e}"));
-                    }
-                    known.failed = true;
-                }
-            }
+        let (mac, is_due) = self.look_up(&client);
+        if !is_due {
+            return mac;
         }
-        known.mac(&client, now)
+        let _turn = match mac {
+            Some(_) => match self.turn.try_lock() {
+                Ok(turn) => turn,
+                Err(_) => return mac,
+            },
+            None => self.turn.lock().await,
+        };
+        // The client before this one can have read the table.
+        let (mac, is_due) = self.look_up(&client);
+        if !is_due {
+            return mac;
+        }
+        let table = tokio::task::spawn_blocking(read_table).await.unwrap_or_else(|e| Err(e.into()));
+        self.known().replace(table, Instant::now());
+        self.look_up(&client).0
+    }
+
+    /// The MAC address that is known now, and if a read is due.
+    fn look_up(&self, client: &Ipv6Addr) -> (Option<MacAddr>, bool) {
+        let (known, now) = (self.known(), Instant::now());
+        (known.mac(client, now), known.is_due(client, now))
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -104,6 +113,18 @@ impl Known {
         self.read.is_none_or(|read| now.duration_since(read) >= wait)
     }
 
+    /// Use the result of a read that ended now.
+    fn replace(&mut self, table: Result<Vec<Entry>>, now: Instant) {
+        self.read = Some(now);
+        match &table {
+            Ok(table) => self.update(table, now),
+            // Log a failure one time, not at each read.
+            Err(e) if !self.failed => log::write(format!("warning: cannot read the neighbor table: {e}")),
+            Err(_) => {}
+        }
+        self.failed = table.is_err();
+    }
+
     fn update(&mut self, table: &[Entry], now: Instant) {
         let mut found = HashMap::new();
         for (ip, mac) in table {
@@ -123,25 +144,30 @@ impl Known {
 
 /// Ask the kernel for the IPv6 neighbor table. This needs no privilege.
 fn read_table() -> Result<Vec<Entry>> {
+    let end = Instant::now() + TIMEOUT;
     // A change of the table can interrupt a read.
-    let mut result = read_once();
+    let mut result = read_once(end);
     for _ in 1..TRIES {
         if !matches!(&result, Err(e) if e.kind() == ErrorKind::Interrupted) {
             break;
         }
-        result = read_once();
+        result = read_once(end);
     }
     result
 }
 
-fn read_once() -> Result<Vec<Entry>> {
+fn read_once(end: Instant) -> Result<Vec<Entry>> {
     let protocol = Protocol::from(libc::NETLINK_ROUTE);
     let mut socket = Socket::new(Domain::from(libc::AF_NETLINK), Type::RAW, Some(protocol))?;
-    socket.set_read_timeout(Some(TIMEOUT))?;
     socket.send(&request())?;
     let mut table = Vec::new();
     let mut buffer = vec![0; BUFFER];
     loop {
+        let rest = end.saturating_duration_since(Instant::now());
+        if rest.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        socket.set_read_timeout(Some(rest))?;
         let size = socket.read(&mut buffer)?;
         if size == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
@@ -314,8 +340,33 @@ mod tests {
     async fn a_client_that_the_table_does_not_have_gets_no_mac_address() {
         let neighbors = Neighbors::default();
         assert_eq!(neighbors.mac(ip(1).into()).await, None);
-        let known = neighbors.0.lock().await;
+        let known = neighbors.known();
         assert!(known.read.is_some() && !known.failed);
+    }
+
+    #[tokio::test]
+    async fn a_known_client_does_not_wait_for_a_read() {
+        let neighbors = Neighbors::default();
+        neighbors.known().update(&[(ip(1), ONE.into())], Instant::now());
+        let _turn = neighbors.turn.lock().await;
+        let wait = |client: Ipv6Addr| tokio::time::timeout(GAP, neighbors.mac(client.into()));
+        assert_eq!(wait(ip(1)).await, Ok(Some(ONE.into())));
+        assert!(wait(ip(2)).await.is_err());
+    }
+
+    #[test]
+    fn a_read_has_an_end() {
+        assert_eq!(read_once(Instant::now()).unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_devices() {
+        let now = Instant::now();
+        let mut known = known(&[(ip(1), ONE.into())], now);
+        known.replace(Err(ErrorKind::TimedOut.into()), now);
+        assert!(known.failed && known.mac(&ip(1), now) == Some(ONE.into()));
+        known.replace(Ok(Vec::new()), now);
+        assert!(!known.failed);
     }
 
     #[test]
