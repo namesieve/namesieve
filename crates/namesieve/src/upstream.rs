@@ -147,9 +147,10 @@ impl Upstreams {
     /// A client that validates for itself needs the signatures (RFC 4035 section 3.2.1).
     /// The second value is false if the query had no EDNS, and so no DO flag.
     pub async fn ask_signed(&self, query: Query, checking_disabled: bool, dnssec_ok: bool) -> (Answer, bool) {
-        let name = query.name().clone();
+        let (name, kind) = (query.name().clone(), query.query_type());
         let (mut answer, edns) = self.ask_servers(query, checking_disabled, dnssec_ok).await;
         answer.keep_related(&name);
+        answer.secure &= !has_open_alias(&answer.answers, kind);
         answer.tidy_ttls();
         (answer, edns)
     }
@@ -488,6 +489,13 @@ fn validated(response: &DnsResponse, shown: Option<&Name>) -> Answer {
         && records().all(|r: &Record| r.proof == Proof::Secure)
         && !uses_sha1(response);
     answer(response, secure)
+}
+
+/// If the answer has a CNAME record, but no record of the asked type at the end of the chain. `hickory`
+/// does not check the proof that the target has no such record.
+fn has_open_alias(answers: &[Record], asked: RecordType) -> bool {
+    let has = |kind| answers.iter().any(|record| record.record_type() == kind);
+    asked != RecordType::ANY && has(RecordType::CNAME) && !has(asked)
 }
 
 /// If a signature that proved the answer uses RSASHA1 or RSASHA1-NSEC3-SHA1 (RFC 9905). This is for a

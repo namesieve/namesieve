@@ -2400,7 +2400,21 @@ The server validates the answers of the upstream.
 
 - Given a signed CNAME to a name below a signed wildcard
 - When a client asks for the first name
-- Then the reply has the address
+- Then the reply has the address and the AD flag
+
+#### Refuse a wildcard answer for a name that exists.
+
+- Given an attacker that sends a signed wildcard record for a name
+- And the NSEC record of this name, which shows that the name exists
+- When a client asks for the name
+- Then the reply is SERVFAIL
+
+#### Do not mark a CNAME to a name that does not exist as authentic.
+
+- Given a signed CNAME to a name that does not exist
+- When a client asks for the address of the first name
+- Then the reply is NXDOMAIN with the CNAME and no AD flag
+- And the CNAME record itself has the AD flag
 
 #### Keep the names out of the warnings without a query log.
 
