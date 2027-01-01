@@ -36,11 +36,29 @@ These rules apply to each person and each AI agent that changes this repo.
 
 - No `unsafe` code.
 - Keep comments short. Use Simplified Technical English where it stays clear.
+- A comment gives the reason, not the steps. Name the RFC section if a rule comes from an RFC.
+- Change only what the issue needs. Use the functions that exist before you add one.
+
+Rust:
+
+- `make fmt` formats the code. `make lint` must give no warnings. Do not use `#[allow]` without a reason.
+- Data from the network, a file or the kernel must not cause a panic. Return an error.
+- Give each queue, cache and wait that a client or a server can cause a limit.
+- Do not block in `async` code, and do not hold a `std` lock across an `.await`.
+- Log a repeated failure one time, or use `log::repeated`.
+
+Python:
+
 - Python is for tests only. Use `uv` environments. Follow PEP 8 and PEP 257.
+- `ruff` checks the format and the docstrings. `make e2e` runs it.
 
 ## Tests
 
 - Write a failing test before the code. Test real behavior only.
+- Each bug fix must have a regression guard: a test that fails without the fix and passes with it. This is also true for a fix after a review.
+- Run the guard on the code without the fix, and see it fail for the correct reason. A guard that you did not see fail proves nothing.
+- Name the guard in the pull request, and say that it failed without the fix. If a guard is not possible, give the reason there.
+- Do not remove or weaken a guard to make a change pass.
 - Put Rust unit tests in the module that they test.
 - End-to-end tests are in `e2e/`, with `pytest` and not `unittest`.
 - `e2e/base_test_case.py` has `BaseTestCase`, with the steps that more than one focus area uses.
