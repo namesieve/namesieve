@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "namesieve"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "namesieve-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hickory-proto",
  "idna",

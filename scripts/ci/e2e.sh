@@ -1,19 +1,16 @@
 #!/bin/sh
 # Lint and run the end-to-end tests. Runs in the uv container, locally (make e2e).
-# Usage: e2e.sh [docs|node]
-#   docs   Format the tests and write test_scenarios.md.
-#   node   Test the program of a release that the node built. CI puts uv in PATH.
+# Usage: e2e.sh [docs|release]
+#   docs     Format the tests and write test_scenarios.md.
+#   release  Test the program in dist/ (make release).
 set -eu
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$PWD/.cache/uv}"
 export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$PWD/.cache/e2e-venv}"
 export PYTHONDONTWRITEBYTECODE=1
 export NAMESIEVE_BIN="${NAMESIEVE_BIN:-$PWD/target/debug/namesieve}"
 case "${1:-}" in
-node)
-    NAMESIEVE_BIN=$(ls "$PWD"/node-outputs/namesieve-*-"$(uname -m)"-linux-gnu)
-    # The version of the uv image.
-    export UV_PYTHON=3.14
-    chmod +x "$NAMESIEVE_BIN"
+release)
+    NAMESIEVE_BIN=$(ls "$PWD"/dist/namesieve-*-"$(uname -m)"-linux-gnu)
     # release.sh checks the version. Only other builds end with -dev.
     set -- --deselect cli/test_check.py::TestCheck::test_version
     ;;

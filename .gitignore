@@ -1,6 +1,6 @@
 /target/
 /dist/
-/node-outputs/
+/builds/
 /signed/
 /.cargo-home/
 /.cache/

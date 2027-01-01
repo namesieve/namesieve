@@ -6,7 +6,7 @@ TRIVY_IMAGE := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5
 COMMIT := $(shell git describe --always --dirty --abbrev=40 --match=-none 2>/dev/null)
 RUN = mkdir -p .cache/home && docker run --rm -e BUILD_COMMIT=$(COMMIT) -u $(shell id -u):$(shell id -g) -v $(CURDIR):/work -w /work -e HOME=/work/.cache/home
 
-.PHONY: ci release lint test fmt bench build lock audit cargo-audit e2e e2e-docs
+.PHONY: ci release lint test fmt bench build lock audit cargo-audit e2e e2e-docs e2e-release release-sign
 
 ci: ## All CI checks
 	$(RUN) $(RUST_IMAGE) scripts/ci/rust-checks.sh
@@ -29,8 +29,14 @@ e2e: ## End-to-end tests
 e2e-docs: ## Format the tests and write test_scenarios.md
 	$(RUN) $(UV_IMAGE) scripts/ci/e2e.sh docs
 
-release: ## The program of a release for this computer in dist/, without a signature
+release: ## The files of a release for this computer in dist/, without a signature
 	$(subst docker run,docker run -e BUILD_VERSION=$(shell sh scripts/ci/version.sh),$(RUN)) $(RUST_IMAGE) scripts/ci/release.sh build
+
+e2e-release: ## End-to-end tests of the program in dist/
+	$(RUN) $(UV_IMAGE) scripts/ci/e2e.sh release
+
+release-sign: ## Sign the files in builds/ with RELEASE_SIGNING_KEY
+	$(subst docker run,docker run -e RELEASE_SIGNING_KEY -e BUILD_VERSION=$(shell sh scripts/ci/version.sh),$(RUN)) $(RUST_IMAGE) scripts/ci/release.sh sign
 
 audit: cargo-audit
 	$(RUN) --entrypoint sh $(TRIVY_IMAGE) scripts/ci/trivy.sh
