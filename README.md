@@ -127,6 +127,7 @@ Each tool runs in a container. You need Docker and `make`.
 | `make build` | Release binary |
 | `make release` | The program of a release for your computer and the systemd unit in `dist/`, without a signature |
 | `make lock` | Update `Cargo.lock` |
+| `make cargo-audit` | Check `Cargo.lock` for known advisories |
 
 ## History
 
