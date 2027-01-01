@@ -365,6 +365,21 @@ mod tests {
         assert!(wait(ip(2)).await.is_err());
     }
 
+    #[tokio::test]
+    async fn a_query_that_ends_early_keeps_the_gap() {
+        let neighbors = Neighbors::default();
+        {
+            let mut query = std::pin::pin!(neighbors.mac(ip(1).into()));
+            // One step starts the read. Then the query ends.
+            std::future::poll_fn(|context| {
+                assert!(query.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(neighbors.known().read.is_some());
+    }
+
     #[test]
     fn a_read_has_an_end() {
         assert_eq!(read_once(Instant::now()).unwrap_err().kind(), ErrorKind::TimedOut);

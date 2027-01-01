@@ -513,6 +513,12 @@ The neighbor table gives the MAC address of an IPv6 client.
 - When a configured device gets a new address
 - Then the device gets the reply of its group
 
+#### Read the leases early for a device that only the table has.
+
+- Given a device in the neighbor table and a lease that starts later
+- When the device sends a query from its IPv6 address
+- Then the server reads the leases before the next interval
+
 ### TestTrial
 
 A test device gets the policy of its tier.
