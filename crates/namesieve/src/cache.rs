@@ -210,7 +210,7 @@ fn is_proof(record: &Record) -> bool {
 }
 
 /// The type that a record belongs to for its record set. A signature belongs to the set that it covers.
-fn set_type(record: &Record) -> RecordType {
+pub fn set_type(record: &Record) -> RecordType {
     match &record.data {
         RData::DNSSEC(DNSSECRData::RRSIG(signature)) => signature.input().type_covered,
         _ => record.record_type(),

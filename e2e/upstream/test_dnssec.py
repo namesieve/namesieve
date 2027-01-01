@@ -550,21 +550,191 @@ class TestDnssec(UpstreamBaseTestCase):
         self.then_answers_are()
 
     def test_alias_to_missing_name(self) -> None:
-        """Do not mark a CNAME to a name that does not exist as authentic.
+        """Validate the proof that the target of a CNAME does not exist.
 
         Given a signed CNAME to a name that does not exist
         When a client asks for the address of the first name
-        Then the reply is NXDOMAIN with the CNAME and no AD flag
+        Then the reply is NXDOMAIN with the CNAME and the AD flag
         And the CNAME record itself has the AD flag
         """
         self.serve()
         self.when_query("dangling.signed.test", ad=True)
         self.then_code_is("NXDOMAIN")
         self.then_answers_are("none.signed.test.")
-        self.then_authentic(False)
+        self.then_authentic(True)
         self.when_query("dangling.signed.test", "CNAME", ad=True)
         self.then_answers_are("none.signed.test.")
         self.then_authentic(True)
+
+    @pytest.mark.parametrize("code", ["NOERROR", "NXDOMAIN"])
+    def test_false_denial_after_an_alias(self, code: str) -> None:
+        """Do not accept a target without records and without a proof.
+
+        Given a signed CNAME and an attacker that hides the target
+        When the attacker changes only the reply for the first name
+        Then the client gets the address of the target
+        And it is SERVFAIL if the reply for the target is also false
+        """
+        self.serve()
+        self.upstream.zone.false_code = dns.rcode.from_text(code)
+        self.when_query("cut.signed.test", ad=True)
+        self.then_code_is("NOERROR")
+        self.then_answers_are("www.signed.test.", ADDRESS)
+        self.then_authentic(True)
+        self.when_query("lost.signed.test", ad=True)
+        self.then_code_is("SERVFAIL")
+        self.then_answers_are()
+
+    def test_false_code_after_an_alias(self) -> None:
+        """Do not accept a false NXDOMAIN for records that exist.
+
+        Given an attacker that changes only the code of a signed reply
+        When a client asks for the address or for the CNAME record
+        Then the reply has the records and the code NOERROR
+        """
+        self.serve()
+        self.upstream.zone.false_code = dns.rcode.NXDOMAIN
+        self.when_query("flipped.signed.test", ad=True)
+        self.then_code_is("NOERROR")
+        self.then_answers_are("www.signed.test.", ADDRESS)
+        self.when_query("flipped.signed.test", "CNAME", ad=True)
+        self.then_code_is("NOERROR")
+        self.then_answers_are("www.signed.test.")
+
+    def test_alias_to_name_without_the_type(self) -> None:
+        """Validate the proof that the target of a CNAME has no such type.
+
+        Given a signed CNAME to a name that has only an IPv4 address
+        When a client asks for the IPv6 address of the first name
+        Then the reply has only the CNAME and the AD flag
+        """
+        self.serve()
+        self.when_query("cut.signed.test", "AAAA", ad=True)
+        self.then_code_is("NOERROR")
+        self.then_answers_are("www.signed.test.")
+        self.then_authentic(True)
+
+    def test_chain_without_an_end(self) -> None:
+        """Limit the queries for the targets of a chain.
+
+        Given signed CNAME records, where each reply has only the next one
+        When a client asks for the first name
+        Then the reply is SERVFAIL
+        And the upstream got queries for only 3 targets
+        """
+        self.serve()
+        self.when_query("hop0.signed.test", ad=True)
+        self.then_code_is("SERVFAIL")
+        for number, count in enumerate([1, 1, 1, 1, 0]):
+            self.then_upstream_count(f"hop{number}.signed.test", "A", count)
+
+    @pytest.mark.parametrize("code", ["NOERROR", "NXDOMAIN"])
+    def test_alias_loop(self, code: str) -> None:
+        """Refuse a loop of signed CNAME records.
+
+        Given two signed CNAME records that point at each other
+        When a client asks for the address of the first name
+        Then the reply is SERVFAIL and no AD flag
+        """
+        self.serve()
+        self.upstream.zone.false_code = dns.rcode.from_text(code)
+        self.when_query("loop1.signed.test", ad=True)
+        self.then_code_is("SERVFAIL")
+        self.then_authentic(False)
+
+    def test_proof_of_an_alias_from_a_wildcard(self) -> None:
+        """Keep the proof for a CNAME that comes from a wildcard.
+
+        Given a signed wildcard CNAME to a name with only an IPv4 address
+        When a client asks for the IPv6 address of a name below the wildcard
+        Then the reply has the proof that no closer name exists
+        And the proof that the target has no such type
+        """
+        self.serve()
+        self.when_query("x.wlink.signed.test", "AAAA", ad=True, do=True)
+        self.then_code_is("NOERROR")
+        self.then_authentic(True)
+        proofs = [
+            rrset.name.to_text()
+            for rrset in self.reply.authority
+            if rrset.rdtype == dns.rdatatype.NSEC
+        ]
+        assert sorted(proofs) == ["*.wlink.signed.test.", "www.signed.test."]
+        covered = [
+            rrset.name.to_text()
+            for rrset in self.reply.authority
+            if rrset.rdtype == dns.rdatatype.RRSIG
+            and rrset.covers == dns.rdatatype.NSEC
+        ]
+        assert sorted(covered) == sorted(proofs)
+
+    def test_time_of_a_slow_chain(self) -> None:
+        """Share one time limit between the names of a chain.
+
+        Given signed CNAME records in zones with a slow server
+        When a client asks for the first name
+        Then the reply is SERVFAIL after the time limit of one validation
+        """
+        zone = SignedZone()
+        for number in range(1, 6):
+            zone.child(f"far{number}")
+        self.given_upstream(zone=zone)
+        self.given_file("anchor.key", zone.anchor())
+        self.when_serving(config(self.upstream.port))
+        self.upstream.delay = 1.5
+        start = time.monotonic()
+        self.reply = dns.query.udp(
+            dns.message.make_query("next.far1.signed.test", "A"),
+            "127.0.0.1",
+            port=self.ports[0],
+            timeout=90,
+        )
+        self.then_code_is("SERVFAIL")
+        assert 18 < time.monotonic() - start < 23
+
+    def test_alias_to_a_delegation(self) -> None:
+        """Answer a DS query for a CNAME to a zone with wrong keys.
+
+        Given a signed CNAME to a zone that has a DS set and a wrong key
+        When a client asks for the DS set of the first name
+        Then the reply has the CNAME and the same DS set as the zone
+        """
+        self.serve_child("child", keys="other")
+        self.when_query("child.signed.test", "DS")
+        self.then_code_is("NOERROR")
+        (rrset,) = self.reply.answer
+        expected = [data.to_text() for data in rrset]
+        self.when_query("to-child.signed.test", "DS")
+        self.then_code_is("NOERROR")
+        self.then_answers_are("child.signed.test.", *expected)
+
+    def test_alias_to_a_zone_without_signatures(self) -> None:
+        """Give no AD flag if the target has no signature.
+
+        Given a signed CNAME to a name in a zone that is not signed
+        When a client asks for the first name and the reply has no target
+        Then the client gets the address of the target without the AD flag
+        """
+        self.serve()
+        self.when_query("to-plain.signed.test", ad=True)
+        self.then_code_is("NOERROR")
+        self.then_answers_are("www.plain.signed.test.", ADDRESS)
+        self.then_authentic(False)
+
+    def test_alias_in_a_zone_without_signatures(self) -> None:
+        """Ask no more queries for a CNAME that has no signature.
+
+        Given a CNAME in a zone that is not signed
+        When a client asks for an address and the reply has only the CNAME
+        Then the reply goes to the client without the AD flag
+        And the upstream got no query for the target
+        """
+        self.serve()
+        self.when_query("link.plain.signed.test", ad=True)
+        self.then_code_is("NOERROR")
+        self.then_answers_are("none.signed.test.")
+        self.then_authentic(False)
+        self.then_upstream_count("none.signed.test", "A", 0)
 
     @pytest.mark.parametrize("names", [True, False])
     def test_names_in_warnings(self, names: bool) -> None:

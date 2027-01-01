@@ -2432,12 +2432,76 @@ The server validates the answers of the upstream.
 - When a client asks for the name
 - Then the reply is SERVFAIL
 
-#### Do not mark a CNAME to a name that does not exist as authentic.
+#### Validate the proof that the target of a CNAME does not exist.
 
 - Given a signed CNAME to a name that does not exist
 - When a client asks for the address of the first name
-- Then the reply is NXDOMAIN with the CNAME and no AD flag
+- Then the reply is NXDOMAIN with the CNAME and the AD flag
 - And the CNAME record itself has the AD flag
+
+#### Do not accept a target without records and without a proof.
+
+- Given a signed CNAME and an attacker that hides the target
+- When the attacker changes only the reply for the first name
+- Then the client gets the address of the target
+- And it is SERVFAIL if the reply for the target is also false
+
+#### Do not accept a false NXDOMAIN for records that exist.
+
+- Given an attacker that changes only the code of a signed reply
+- When a client asks for the address or for the CNAME record
+- Then the reply has the records and the code NOERROR
+
+#### Validate the proof that the target of a CNAME has no such type.
+
+- Given a signed CNAME to a name that has only an IPv4 address
+- When a client asks for the IPv6 address of the first name
+- Then the reply has only the CNAME and the AD flag
+
+#### Limit the queries for the targets of a chain.
+
+- Given signed CNAME records, where each reply has only the next one
+- When a client asks for the first name
+- Then the reply is SERVFAIL
+- And the upstream got queries for only 3 targets
+
+#### Refuse a loop of signed CNAME records.
+
+- Given two signed CNAME records that point at each other
+- When a client asks for the address of the first name
+- Then the reply is SERVFAIL and no AD flag
+
+#### Keep the proof for a CNAME that comes from a wildcard.
+
+- Given a signed wildcard CNAME to a name with only an IPv4 address
+- When a client asks for the IPv6 address of a name below the wildcard
+- Then the reply has the proof that no closer name exists
+- And the proof that the target has no such type
+
+#### Share one time limit between the names of a chain.
+
+- Given signed CNAME records in zones with a slow server
+- When a client asks for the first name
+- Then the reply is SERVFAIL after the time limit of one validation
+
+#### Answer a DS query for a CNAME to a zone with wrong keys.
+
+- Given a signed CNAME to a zone that has a DS set and a wrong key
+- When a client asks for the DS set of the first name
+- Then the reply has the CNAME and the same DS set as the zone
+
+#### Give no AD flag if the target has no signature.
+
+- Given a signed CNAME to a name in a zone that is not signed
+- When a client asks for the first name and the reply has no target
+- Then the client gets the address of the target without the AD flag
+
+#### Ask no more queries for a CNAME that has no signature.
+
+- Given a CNAME in a zone that is not signed
+- When a client asks for an address and the reply has only the CNAME
+- Then the reply goes to the client without the AD flag
+- And the upstream got no query for the target
 
 #### Keep the names out of the warnings without a query log.
 
