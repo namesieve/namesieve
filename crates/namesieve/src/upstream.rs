@@ -36,6 +36,8 @@ const VALIDATIONS: usize = 64;
 /// Longest time of one validation. Each query to the upstream has its own limit. This one is for a fault that
 /// makes a validation wait for itself: it must not keep the place of a client query.
 const VALIDATION_TIME: Duration = Duration::from_secs(20);
+/// Most targets of CNAME records that one client query asks for, if the reply has no records for them.
+const TARGETS: usize = 3;
 /// The threads of the validations.
 static THREADS: Mutex<Option<Runtime>> = Mutex::new(None);
 /// Time in which queries to the upstream have no EDNS after it answered FORMERR or NOTIMP to one.
@@ -148,11 +150,55 @@ impl Upstreams {
     /// The second value is false if the query had no EDNS, and so no DO flag.
     pub async fn ask_signed(&self, query: Query, checking_disabled: bool, dnssec_ok: bool) -> (Answer, bool) {
         let (name, kind) = (query.name().clone(), query.query_type());
-        let (mut answer, edns) = self.ask_servers(query, checking_disabled, dnssec_ok).await;
+        // The targets share the work of the client query.
+        let work = Arc::new(Work::new(policy::QUERY_WORK));
+        let (mut answer, edns) = self.ask_servers(query, checking_disabled, dnssec_ok, &work).await;
         answer.keep_related(&name);
-        answer.secure &= !has_open_end(&answer, kind);
+        if self.validator.is_some() && !checking_disabled {
+            answer = self.with_proven_end(answer, name, kind, &work).await;
+        }
         answer.tidy_ttls();
         (answer, edns)
+    }
+
+    /// `hickory` does not check the proof that the target of a CNAME record does not exist or has no
+    /// record of the asked type (RFC 4035 section 5.4). Ask for the target itself, which has the full
+    /// check. An attacker can also change a CNAME record that is not secure, so such a chain has no
+    /// more queries.
+    async fn with_proven_end(
+        &self,
+        mut answer: Answer,
+        mut name: Name,
+        kind: RecordType,
+        work: &Arc<Work>,
+    ) -> Answer {
+        for _ in 0..TARGETS {
+            match chain_end(&answer, &name, kind) {
+                End::Checked => return answer,
+                End::Exists => {
+                    // The response code has no signature.
+                    answer.code = ResponseCode::NoError;
+                    return answer;
+                }
+                End::Open(target) => name = target,
+            }
+            let query = Query::query(name.clone(), kind);
+            let mut target = self.ask_servers(query, false, false, work).await.0;
+            target.keep_related(&name);
+            if !matches!(target.code, ResponseCode::NoError | ResponseCode::NXDomain) {
+                return failed(ResponseCode::ServFail);
+            }
+            answer.answers.retain(|record| record.name != name);
+            answer.secure = target.secure && is_secure(answer.answers.iter());
+            answer.answers.append(&mut target.answers);
+            answer.authorities = target.authorities;
+            answer.code = target.code;
+        }
+        match chain_end(&answer, &name, kind) {
+            End::Open(_) => bogus(self.log_names.then_some(&name)),
+            End::Checked => answer,
+            End::Exists => Answer { code: ResponseCode::NoError, ..answer },
+        }
     }
 
     /// Send a query without DNSSEC validation. A server that answers FORMERR or NOTIMP to a query
@@ -213,7 +259,13 @@ impl Upstreams {
         second
     }
 
-    async fn ask_servers(&self, query: Query, checking_disabled: bool, dnssec_ok: bool) -> (Answer, bool) {
+    async fn ask_servers(
+        &self,
+        query: Query,
+        checking_disabled: bool,
+        dnssec_ok: bool,
+        work: &Arc<Work>,
+    ) -> (Answer, bool) {
         let mut options = DnsRequestOptions::default();
         options.use_edns = true;
         options.recursion_desired = true;
@@ -225,7 +277,7 @@ impl Upstreams {
         let validator = self.validator.as_ref().filter(|_| !checking_disabled && !skip);
         let shown = self.log_names.then_some(&name);
         let (result, edns) = match validator {
-            Some(validator) => (validator.ask(query, options).await, true),
+            Some(validator) => (validator.ask(query, options, work).await, true),
             None => {
                 let unchecked = checking_disabled || (self.validator.is_some() && skip);
                 self.send_plain(query, options, unchecked).await
@@ -325,7 +377,13 @@ impl Validator {
         Ok(Validator { handle, chain, threads: threads()? })
     }
 
-    async fn ask(&self, query: Query, options: DnsRequestOptions) -> Result<DnsResponse, NetError> {
+    async fn ask(
+        &self,
+        query: Query,
+        options: DnsRequestOptions,
+        work: &Arc<Work>,
+    ) -> Result<DnsResponse, NetError> {
+        work.start_question();
         let (handle, chain) = (self.handle.clone(), self.chain.clone());
         // The set stops the task if the client query stops.
         let mut task = JoinSet::new();
@@ -333,7 +391,7 @@ impl Validator {
             let result = handle.lookup(query, options).first_answer().await;
             without_sha1(result, &handle, &chain, options).await
         };
-        task.spawn_on(WORK.scope(Arc::new(Work::new(policy::QUERY_WORK)), lookup), &self.threads);
+        task.spawn_on(WORK.scope(Arc::clone(work), lookup), &self.threads);
         let result = tokio::time::timeout(VALIDATION_TIME, task.join_next()).await;
         result.ok().flatten().and_then(Result::ok).unwrap_or(Err(NetError::Message("the validation stopped")))
     }
@@ -477,36 +535,70 @@ fn bogus(name: Option<&Name>) -> Answer {
 
 /// The answer, or `ServFail` if a record did not validate.
 fn validated(response: &DnsResponse, shown: Option<&Name>) -> Answer {
-    // Only the signature that was used has a proof, so look at the signed records.
-    let records = || {
-        let all = response.answers.iter().chain(&response.authorities);
-        all.filter(|r| r.record_type() != RecordType::RRSIG)
-    };
-    if records().any(|r| matches!(r.proof, Proof::Bogus | Proof::Indeterminate)) {
+    let records = || response.answers.iter().chain(&response.authorities);
+    if signed(records()).any(|r| matches!(r.proof, Proof::Bogus | Proof::Indeterminate)) {
         return bogus(shown);
     }
-    let secure = records().next().is_some()
-        && records().all(|r: &Record| r.proof == Proof::Secure)
-        && !uses_sha1(response);
-    answer(response, secure)
+    answer(response, is_secure(records()))
 }
 
-/// If the answer has records, but also says that the last name of its CNAME chain does not exist or has
-/// no record of the asked type. `hickory` does not check the proof of this. The response code has no
-/// signature, so NXDOMAIN with records is never proven.
-fn has_open_end(answer: &Answer, asked: RecordType) -> bool {
-    let has = |kind| answer.answers.iter().any(|record| record.record_type() == kind);
-    let missing = answer.code == ResponseCode::NXDomain && !answer.answers.is_empty();
-    missing || (asked != RecordType::ANY && has(RecordType::CNAME) && !has(asked))
+/// The records without the signatures. Only the signature that was used has a proof.
+fn signed<'a>(records: impl Iterator<Item = &'a Record>) -> impl Iterator<Item = &'a Record> {
+    records.filter(|record| record.record_type() != RecordType::RRSIG)
 }
 
-/// If a signature that proved the answer uses RSASHA1 or RSASHA1-NSEC3-SHA1 (RFC 9905). This is for a
+/// If there are records, and a signature that is not RSASHA1 proved each one.
+fn is_secure<'a>(records: impl Iterator<Item = &'a Record> + Clone) -> bool {
+    signed(records.clone()).next().is_some()
+        && signed(records.clone()).all(|record| record.proof == Proof::Secure)
+        && !uses_sha1(records)
+}
+
+/// The end of a CNAME chain.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// The validation has checked it, or the chain is not secure.
+    Checked,
+    /// It has a secure record of the asked type.
+    Exists,
+    /// The reply has no record of the asked type for this target.
+    Open(Name),
+}
+
+/// Follow the CNAME records from `name`.
+fn chain_end(answer: &Answer, name: &Name, asked: RecordType) -> End {
+    let records = || signed(answer.answers.iter());
+    if records().next().is_none() || records().any(|record| record.proof != Proof::Secure) {
+        return End::Checked;
+    }
+    let mut end = name;
+    if !matches!(asked, RecordType::CNAME | RecordType::ANY) {
+        // Each record is for one step, so a loop also ends.
+        for _ in records() {
+            let target = records().find_map(|record| match &record.data {
+                RData::CNAME(target) if record.name == *end => Some(&target.0),
+                _ => None,
+            });
+            let Some(target) = target else { break };
+            end = target;
+        }
+    }
+    let is_asked = |kind| asked == RecordType::ANY || kind == asked;
+    if records().any(|record| record.name == *end && is_asked(record.record_type())) {
+        End::Exists
+    } else if end == name {
+        End::Checked
+    } else {
+        End::Open(end.clone())
+    }
+}
+
+/// If a signature that proved a record uses RSASHA1 or RSASHA1-NSEC3-SHA1 (RFC 9905). This is for a
 /// zone that also has a DS record or a trust anchor for another algorithm.
-fn uses_sha1(response: &DnsResponse) -> bool {
-    let all = response.answers.iter().chain(&response.authorities);
-    all.filter(|r| r.proof == Proof::Secure).any(|r| match &r.data {
+fn uses_sha1<'a>(mut records: impl Iterator<Item = &'a Record>) -> bool {
+    records.any(|record| match &record.data {
         RData::DNSSEC(DNSSECRData::RRSIG(signature)) => {
-            policy::is_sha1_algorithm(signature.input().algorithm)
+            record.proof == Proof::Secure && policy::is_sha1_algorithm(signature.input().algorithm)
         }
         _ => false,
     })
@@ -635,24 +727,39 @@ mod tests {
     }
 
     #[test]
-    fn a_denial_after_records_is_not_proven() {
-        let name = Name::from_ascii("a.example.").unwrap();
-        let alias = Record::from_rdata(name.clone(), 60, RData::CNAME(CNAME(name)));
-        let address = response(Proof::Secure).answers[0].clone();
-        let open = |code, answers: &[&Record], asked| {
-            let answers = answers.iter().map(|&record| record.clone()).collect();
-            has_open_end(&Answer { code, answers, authorities: Vec::new(), secure: true }, asked)
+    fn a_chain_ends_at_the_last_target() {
+        let name = |text: &str| Name::from_ascii(text).unwrap();
+        let record = |owner: &str, data, proof| {
+            let mut record = Record::from_rdata(name(owner), 60, data);
+            record.proof = proof;
+            record
         };
-        let (found, missing) = (ResponseCode::NoError, ResponseCode::NXDomain);
-        assert!(open(found, &[&alias], RecordType::A));
-        assert!(!open(found, &[&alias, &address], RecordType::A));
-        assert!(!open(found, &[&alias], RecordType::CNAME) && !open(found, &[&alias], RecordType::ANY));
-        // A false response code.
-        for asked in [RecordType::A, RecordType::CNAME, RecordType::ANY] {
-            assert!(open(missing, &[&alias, &address], asked));
-        }
-        // A denial without records has the full check.
-        assert!(!open(missing, &[], RecordType::A) && !open(found, &[], RecordType::A));
+        let alias =
+            |owner: &str, target: &str| record(owner, RData::CNAME(CNAME(name(target))), Proof::Secure);
+        let address = |owner: &str| record(owner, RData::A(A::new(192, 0, 2, 1)), Proof::Secure);
+        let end = |answers: &[Record], asked| {
+            // A false code does not change the end.
+            let code = ResponseCode::NXDomain;
+            let answer = Answer { code, answers: answers.to_vec(), authorities: Vec::new(), secure: true };
+            chain_end(&answer, &name("a.example."), asked)
+        };
+        let (a, b) = (alias("a.example.", "b.example."), alias("b.example.", "c.example."));
+        let open = |target| End::Open(name(target));
+        assert_eq!(end(&[b.clone(), a.clone()], RecordType::A), open("c.example."));
+        assert_eq!(end(&[a.clone(), b.clone(), address("c.example.")], RecordType::A), End::Exists);
+        // The record must be at the end, not at the name that has the CNAME record.
+        assert_eq!(end(&[a.clone(), address("a.example.")], RecordType::A), open("b.example."));
+        assert_eq!(end(std::slice::from_ref(&a), RecordType::CNAME), End::Exists);
+        assert_eq!(end(std::slice::from_ref(&a), RecordType::ANY), End::Exists);
+        assert_eq!(end(&[address("a.example.")], RecordType::A), End::Exists);
+        // The validation has checked a denial for the name of the query.
+        assert_eq!(end(&[], RecordType::A), End::Checked);
+        assert_eq!(end(&[address("a.example.")], RecordType::AAAA), End::Checked);
+        let insecure = record("a.example.", a.data.clone(), Proof::Insecure);
+        assert_eq!(end(&[insecure], RecordType::A), End::Checked);
+        // A loop has an end.
+        let back = alias("b.example.", "a.example.");
+        assert_ne!(end(&[a, back], RecordType::A), End::Exists);
     }
 
     #[test]

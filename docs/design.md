@@ -516,7 +516,7 @@ Forward queries to plain or DoT servers. The `unbound` upstream of a Pi-hole hos
 | All records validate | The answer. The AD flag is set if the client sends AD or DO. |
 | A zone that is not signed | The answer, without AD |
 | A zone with only RSASHA1 (RFC 9905) | The answer, without AD |
-| A CNAME record whose target has no record of the asked type | The answer, without AD (see "Known limits") |
+| A signed CNAME record whose target has no record of the asked type | The server asks for the target itself. SERVFAIL if that reply does not validate. |
 | A signature is wrong or absent in a signed zone | SERVFAIL, if there is no expired answer. It is not cached. |
 | The reply is larger than 16 KiB without name compression, or needs too much signature work | SERVFAIL, the same as for a wrong signature |
 | The client sends CD | The data as the upstream sends it, without AD. The cache is not used, also with DNSSEC off. |
@@ -558,6 +558,17 @@ RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures 
 - RFC 4509, section 3: a SHA-1 DS record does not count if the DS set has a stronger digest. If only a SHA-1 record proves the key, the zone gets SERVFAIL. A DS set with only SHA-1 records stays valid.
 - RFC 9905: a zone whose DS records are only for RSASHA1 or RSASHA1-NSEC3-SHA1 (algorithms 5 and 7) is not secure, and also the zones below it. The answers have no AD flag, also if the signatures are wrong. `namesieve` validates the DS set before it accepts wrong data for this reason. It remembers at most 1024 such zones. If a zone also has another algorithm, an answer that only an RSASHA1 signature proves is accepted, without the AD flag.
 
+### The end of a CNAME chain
+
+`hickory` validates the CNAME records of a reply, but not the proof that the last target does not exist or has no record of the asked type (RFC 4035, section 5.4). An attacker could remove the records of the target. Thus `namesieve` does this:
+
+- If the reply has no record of the asked type for the last target, it asks the upstream for the target itself. This reply has the full check. It replaces the end of the first reply, with its response code.
+- It asks for at most 3 targets for one client query. All share the budget for signature checks. If the chain then has no end, the answer is SERVFAIL.
+- If the last target has a secure record of the asked type, the response code is NOERROR. The response code has no signature, so a false NXDOMAIN has no effect.
+- A chain with a CNAME record that is not secure has no more queries. An attacker can change such a record, so a check of its target has no use.
+
+This costs one more query for a signed CNAME record without the asked type, for example for an IPv6 address. The cache keeps the result.
+
 ### Our fork of `hickory`
 
 `Cargo.toml` uses [our fork](https://github.com/namesieve/hickory-dns/tree/namesieve-0.26) of `hickory` 0.26.4, fixed to one commit. The fork has the license of `hickory` (MIT or Apache 2.0) and two changes.
@@ -589,8 +600,6 @@ If the release has the two rules, remove `[patch.crates-io]` and this section, a
 ### Known limits
 
 Known limit: `hickory` 0.26.4 does not support the signature algorithm ED448 (algorithm 16, RFC 9904 asks validators to support it). A zone that has only ED448 keys is treated as not signed: its answers are valid and have no AD flag. This is correct for an algorithm that is not known. Add a test and remove this limit when `hickory` supports the algorithm.
-
-Known limit: `hickory` does not check the proof that the target of a CNAME record has no record of the asked type. Such a reply has no AD flag. The same is true for each NXDOMAIN reply with answer records, because the response code has no signature. A query for the target itself has the full check.
 
 ### Negative trust anchors
 

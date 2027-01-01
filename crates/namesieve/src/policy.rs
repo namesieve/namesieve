@@ -48,6 +48,11 @@ impl Work {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// The next question is one of the client, or a target of its CNAME records.
+    pub fn start_question(&self) {
+        self.started.store(false, Ordering::Relaxed);
+    }
+
     /// True one time: for the question of the client, and not for those of the validation.
     pub fn is_first(&self) -> bool {
         !self.started.swap(true, Ordering::Relaxed)

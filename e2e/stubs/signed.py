@@ -28,6 +28,8 @@ class SignedZone:
         # The TTL of the records, and the seconds that a signature is valid.
         self.ttl = 300
         self.lifetime = 3600
+        # The code of the replies that an attacker changed.
+        self.false_code = dns.rcode.NOERROR
         self.apex = APEX
         self.children: list[ChildZone] = []
         self.key = ec.generate_private_key(ec.SECP256R1())
@@ -67,7 +69,25 @@ class SignedZone:
             return
         owner = f"{name}."
         do = bool(reply.request_do)
-        if owner.endswith(f".plain.{APEX}"):
+        if owner in (f"cut.{APEX}", f"lost.{APEX}", f"flipped.{APEX}"):
+            self._attack(reply, owner, kind, do)
+        elif owner.startswith("hop"):
+            # Each reply has one record of a chain that does not end.
+            number = int(owner.split(".")[0].removeprefix("hop"))
+            target = f"hop{number + 1}.{APEX}"
+            self._add(reply.answer, self._set(owner, "CNAME", target), do)
+        elif owner in (f"to-child.{APEX}", f"to-plain.{APEX}"):
+            # Only the CNAME record, without the records of the target.
+            label = "child" if owner.startswith("to-child") else "www.plain"
+            target = f"{label}.{APEX}"
+            self._add(reply.answer, self._set(owner, "CNAME", target), do)
+        elif owner == f"hidden.{APEX}":
+            # An attacker removed the records and the proof.
+            reply.set_rcode(self.false_code)
+        elif owner == f"link.plain.{APEX}":
+            target = f"none.{APEX}"
+            reply.answer.append(self._set(owner, "CNAME", target))
+        elif owner.endswith(f".plain.{APEX}"):
             if kind == "A":
                 reply.answer.append(self._set(owner, "A", ADDRESS))
         elif owner == f"plain.{APEX}" and kind != "DS":
@@ -107,6 +127,21 @@ class SignedZone:
             reply.set_rcode(dns.rcode.NXDOMAIN)
             # One record from the apex to the apex covers all other names.
             self._deny(reply, APEX, "SOA NS DNSKEY RRSIG NSEC", do)
+
+    def _attack(
+        self, reply: dns.message.Message, owner: str, kind: str, do: bool
+    ) -> None:
+        """Answer with a signed CNAME and change the rest of the reply.
+
+        cut and lost have no records of the target. flipped has all records,
+        and only the code is false.
+        """
+        label = "hidden" if owner.startswith("lost") else "www"
+        target = f"{label}.{APEX}"
+        self._add(reply.answer, self._set(owner, "CNAME", target), do)
+        if owner.startswith("flipped") and kind == "A":
+            self._add(reply.answer, self._set(target, "A", ADDRESS), do)
+        reply.set_rcode(self.false_code)
 
     def _wildcard(
         self, reply: dns.message.Message, owner: str, do: bool
