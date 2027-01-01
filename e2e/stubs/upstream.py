@@ -4,6 +4,7 @@ import collections
 import errno
 import socket
 import threading
+import time
 
 import dns.flags
 import dns.message
@@ -67,6 +68,8 @@ class StubUpstream:
         self.ttl = 300
         self.silent = False
         self.lose = 0
+        # Seconds before each reply.
+        self.delay = 0.0
         # Reply FORMERR to a query with an OPT record, as an old server does.
         self.legacy = False
         # Answer with a lower case name, as a server that does not keep case.
@@ -136,6 +139,7 @@ class StubUpstream:
             return None
         if self.silent or name.startswith("silent"):
             return None
+        time.sleep(self.delay)
         reply = dns.message.make_response(query)
         if self.tcp and not tcp:
             reply.flags |= dns.flags.TC

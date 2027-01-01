@@ -628,6 +628,70 @@ class TestDnssec(UpstreamBaseTestCase):
         for number, count in enumerate([1, 1, 1, 1, 0]):
             self.then_upstream_count(f"hop{number}.signed.test", "A", count)
 
+    @pytest.mark.parametrize("code", ["NOERROR", "NXDOMAIN"])
+    def test_alias_loop(self, code: str) -> None:
+        """Refuse a loop of signed CNAME records.
+
+        Given two signed CNAME records that point at each other
+        When a client asks for the address of the first name
+        Then the reply is SERVFAIL and no AD flag
+        """
+        self.serve()
+        self.upstream.zone.false_code = dns.rcode.from_text(code)
+        self.when_query("loop1.signed.test", ad=True)
+        self.then_code_is("SERVFAIL")
+        self.then_authentic(False)
+
+    def test_proof_of_an_alias_from_a_wildcard(self) -> None:
+        """Keep the proof for a CNAME that comes from a wildcard.
+
+        Given a signed wildcard CNAME to a name with only an IPv4 address
+        When a client asks for the IPv6 address of a name below the wildcard
+        Then the reply has the proof that no closer name exists
+        And the proof that the target has no such type
+        """
+        self.serve()
+        self.when_query("x.wlink.signed.test", "AAAA", ad=True, do=True)
+        self.then_code_is("NOERROR")
+        self.then_authentic(True)
+        proofs = [
+            rrset.name.to_text()
+            for rrset in self.reply.authority
+            if rrset.rdtype == dns.rdatatype.NSEC
+        ]
+        assert sorted(proofs) == ["*.wlink.signed.test.", "www.signed.test."]
+        covered = [
+            rrset.name.to_text()
+            for rrset in self.reply.authority
+            if rrset.rdtype == dns.rdatatype.RRSIG
+            and rrset.covers == dns.rdatatype.NSEC
+        ]
+        assert sorted(covered) == sorted(proofs)
+
+    def test_time_of_a_slow_chain(self) -> None:
+        """Share one time limit between the names of a chain.
+
+        Given signed CNAME records in zones with a slow server
+        When a client asks for the first name
+        Then the reply is SERVFAIL after the time limit of one validation
+        """
+        zone = SignedZone()
+        for number in range(1, 6):
+            zone.child(f"far{number}")
+        self.given_upstream(zone=zone)
+        self.given_file("anchor.key", zone.anchor())
+        self.when_serving(config(self.upstream.port))
+        self.upstream.delay = 1.5
+        start = time.monotonic()
+        self.reply = dns.query.udp(
+            dns.message.make_query("next.far1.signed.test", "A"),
+            "127.0.0.1",
+            port=self.ports[0],
+            timeout=90,
+        )
+        self.then_code_is("SERVFAIL")
+        assert 18 < time.monotonic() - start < 23
+
     def test_alias_to_a_delegation(self) -> None:
         """Answer a DS query for a CNAME to a zone with wrong keys.
 

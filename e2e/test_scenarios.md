@@ -2465,6 +2465,25 @@ The server validates the answers of the upstream.
 - Then the reply is SERVFAIL
 - And the upstream got queries for only 3 targets
 
+#### Refuse a loop of signed CNAME records.
+
+- Given two signed CNAME records that point at each other
+- When a client asks for the address of the first name
+- Then the reply is SERVFAIL and no AD flag
+
+#### Keep the proof for a CNAME that comes from a wildcard.
+
+- Given a signed wildcard CNAME to a name with only an IPv4 address
+- When a client asks for the IPv6 address of a name below the wildcard
+- Then the reply has the proof that no closer name exists
+- And the proof that the target has no such type
+
+#### Share one time limit between the names of a chain.
+
+- Given signed CNAME records in zones with a slow server
+- When a client asks for the first name
+- Then the reply is SERVFAIL after the time limit of one validation
+
 #### Answer a DS query for a CNAME to a zone with wrong keys.
 
 - Given a signed CNAME to a zone that has a DS set and a wrong key

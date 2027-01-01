@@ -562,8 +562,8 @@ RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures 
 
 `hickory` validates the CNAME records of a reply, but not the proof that the last target does not exist or has no record of the asked type (RFC 4035, section 5.4). An attacker could remove the records of the target. Thus `namesieve` does this:
 
-- If the reply has no record of the asked type for the last target, it asks the upstream for the target itself. This reply has the full check. It replaces the end of the first reply, with its response code.
-- It asks for at most 3 targets for one client query. All share the budget for signature checks. If the chain then has no end, the answer is SERVFAIL.
+- If the reply has no record of the asked type for the last target, it asks the upstream for the target itself. This reply has the full check. It replaces the end of the first reply, with its response code. The NSEC and NSEC3 records of the first reply stay, because a client that validates needs the proof for a CNAME record from a wildcard.
+- It asks for at most 3 targets for one client query. All share the budget for signature checks and one time limit of 20 seconds. If the chain then has no end, or is a loop, the answer is SERVFAIL.
 - If the last target has a secure record of the asked type, the response code is NOERROR. The response code has no signature, so a false NXDOMAIN has no effect.
 - A chain with a CNAME record that is not secure has no more queries. An attacker can change such a record, so a check of its target has no use.
 
