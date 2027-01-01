@@ -2,13 +2,10 @@
 
 import signal
 import time
-import urllib.request
 
-import dns.reversename
 import pytest
 
 from local_names.local_names_base_test_case import LocalNamesBaseTestCase
-from stubs.pihole_server import StubPihole
 
 OWNER = "02:00:00:00:00:01"
 GUEST = "02:00:00:00:00:02"
@@ -69,39 +66,13 @@ class TestForwards(LocalNamesBaseTestCase):
     @pytest.fixture(autouse=True)
     def pihole_server(self):
         """Serve the Pi-hole API for each scenario."""
-        self.pihole = StubPihole()
-        yield
-        self.pihole.stop()
+        self.given_pihole()
 
     def serve(self, *, tcp: bool = False) -> None:
         """Start an upstream, a DHCP server and the server."""
         self.given_upstream(RECORDS)
         self.given_dhcp(dict(DHCP), tcp=tcp)
         self.when_serving(config(self.upstream.port, self.dhcp.port))
-
-    def reverse(self, address: str) -> None:
-        """Send a PTR query for an address."""
-        self.when_query(dns.reversename.from_address(address).to_text(), "PTR")
-
-    def then_dhcp_count(self, name: str, kind: str, count: int) -> None:
-        """Check how often the DHCP server got a query."""
-        assert self.dhcp.queries[(name, kind)] == count
-
-    def then_upstream_got_nothing(self) -> None:
-        """Check that no query went to the upstream."""
-        assert not self.upstream.queries
-
-    def then_metric(self, line: str) -> None:
-        """Wait for a line of the metrics page."""
-        url = next(x for x in self.server_log if x.startswith("metrics on "))
-        end = time.monotonic() + 5
-        while True:
-            with urllib.request.urlopen(url.split()[-1], timeout=5) as page:
-                lines = page.read().decode().splitlines()
-            if line in lines:
-                return
-            assert time.monotonic() < end, lines
-            time.sleep(0.1)
 
     def test_lan_name(self) -> None:
         """Send a name of a forwarded domain to the DHCP server.
@@ -332,17 +303,6 @@ class TestForwards(LocalNamesBaseTestCase):
         self.then_code_is("NXDOMAIN")
         self.when_query("cam.home.example")
         self.then_answers_are("10.0.0.50")
-
-    def result_values(self) -> list[str]:
-        """Return the result labels of the metrics page."""
-        url = next(x for x in self.server_log if x.startswith("metrics on "))
-        with urllib.request.urlopen(url.split()[-1], timeout=5) as page:
-            lines = page.read().decode().splitlines()
-        return [
-            line.split('result="')[1].split('"')[0]
-            for line in lines
-            if line.startswith("namesieve_queries_total{")
-        ]
 
     def test_metrics(self) -> None:
         """Count the answers of the DHCP server with their own result.

@@ -14,6 +14,40 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+# The devices of the lease tests. ADULT is in the group adults.
+ADULT = "02:00:00:00:00:01"
+OTHER = "02:00:00:00:00:02"
+
+
+def leases_config(url: str, upstream: int, interval: int, extra: str) -> str:
+    """Return a config that gets leases from Pi-hole."""
+    return f"""
+[dns]
+listen = ["127.0.0.1:0"]
+upstreams = ["127.0.0.1:{upstream}"]
+local_domain = "home.example"
+
+[downloads]
+directory = "cache"
+
+[leases]
+source = "pihole"
+url = "{url}"
+interval_seconds = {interval}
+{extra}
+
+[groups.default]
+[groups.adults]
+
+[[clients]]
+match = "{ADULT}"
+groups = ["adults"]
+
+[[lists]]
+path = "lists/abp.txt"
+groups = ["default"]
+"""
+
 
 def make_certificates(directory: Path) -> None:
     """Write `ca.pem`, `server.pem` and `server.key` for 127.0.0.1.

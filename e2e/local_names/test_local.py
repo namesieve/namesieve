@@ -1,7 +1,5 @@
 """Scenarios of the names that stay at home."""
 
-import dns.reversename
-
 from local_names.local_names_base_test_case import LocalNamesBaseTestCase
 
 RECORDS = {
@@ -39,14 +37,8 @@ ip = "2001:db8::20"
 class TestLocal(LocalNamesBaseTestCase):
     """Local records and local names."""
 
-    def serve(self) -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port))
-
-    def reverse(self, address: str) -> None:
-        """Send a PTR query for an address."""
-        self.when_query(dns.reversename.from_address(address).to_text(), "PTR")
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_reverse_of_a_record(self) -> None:
         """Name the address of a local record.

@@ -1,10 +1,8 @@
 """Scenarios of DNSSEC validation."""
 
-import os
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import dns.flags
 import dns.message
@@ -72,16 +70,6 @@ class TestDnssec(UpstreamBaseTestCase):
         self.given_upstream(zone=zone)
         self.given_file("anchor.key", zone.anchor())
         self.when_serving(config(self.upstream.port, extra))
-
-    def then_authentic(self, expected: bool) -> None:
-        """Check the AD flag."""
-        assert bool(self.reply.flags & dns.flags.AD) is expected
-
-    def then_signed(self, expected: bool) -> None:
-        """Check if the reply has signatures."""
-        rrsets = self.reply.answer + self.reply.authority
-        found = any(r.rdtype == dns.rdatatype.RRSIG for r in rrsets)
-        assert found is expected
 
     @pytest.mark.parametrize(
         "lifetime, code", [(4, "SERVFAIL"), (3600, "NOERROR")]
@@ -498,12 +486,6 @@ class TestDnssec(UpstreamBaseTestCase):
         self.then_code_is("SERVFAIL")
         self.then_server_logs("too many signature checks")
 
-    def cpu_time(self) -> float:
-        """Return the CPU time of the server in seconds."""
-        stat = Path(f"/proc/{self.server.pid}/stat").read_text("ascii")
-        fields = stat.rpartition(")")[2].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-
     def test_silent_name_server(self) -> None:
         """Do not let slow names stop the others.
 
@@ -616,8 +598,3 @@ class TestDnssec(UpstreamBaseTestCase):
         used = self.memory() - before
         print(f"used {used} MiB")
         assert used < 60
-
-    def memory(self) -> int:
-        """Return the memory of the server in MiB."""
-        status = Path(f"/proc/{self.server.pid}/status").read_text("ascii")
-        return int(status.split("VmRSS:")[1].split()[0]) // 1024

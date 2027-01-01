@@ -106,19 +106,8 @@ groups = ["default"]
 class TestRecords(LocalNamesBaseTestCase):
     """Local records of the types that the config can have."""
 
-    def serve(self) -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port))
-
-    def then_reply_is(self, *records: str) -> None:
-        """Check all answer records, each as `owner type data`."""
-        found = [
-            f"{rrset.name} {rrset.rdtype.name} {data.to_text()}"
-            for rrset in self.reply.answer
-            for data in rrset
-        ]
-        assert sorted(found) == sorted(records)
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_cname_chain(self) -> None:
         """Follow local CNAME records to an address.

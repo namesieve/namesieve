@@ -8,7 +8,6 @@ import time
 import pytest
 
 from lists.lists_base_test_case import ListsBaseTestCase
-from stubs.list_server import ListServer
 
 RECORDS = {
     ("ads.example.net", "A"): ["192.0.2.66"],
@@ -47,30 +46,18 @@ def large_list(first: str, count: int) -> str:
 class TestDownload(ListsBaseTestCase):
     """The server downloads the lists and keeps a copy."""
 
+    records = RECORDS
+
     @pytest.fixture(autouse=True)
     def list_server(self):
         """Serve a list for each scenario."""
-        self.lists = ListServer("||ads.example.net^\n")
-        yield
-        self.lists.stop()
+        self.given_lists()
 
-    def serve(self, interval: int = 3600, wait: int = 30) -> None:
-        """Start an upstream and the server."""
-        if not self.upstream:
-            self.given_upstream(RECORDS)
-        port = self.upstream.port
-        self.when_serving(config(self.lists.url, port, interval, wait))
-
-    def restart(self) -> None:
-        """Stop the server and start it again."""
-        self.server.terminate()
-        self.server.wait(timeout=10)
-        self.serve()
-
-    def then_blocked(self, name: str) -> None:
-        """Check that the server blocks a name."""
-        self.when_query(name)
-        self.then_answers_are("0.0.0.0")
+    def config(
+        self, upstream: int, interval: int = 3600, wait: int = 30
+    ) -> str:
+        """Return a config with the list of the list server."""
+        return config(self.lists.url, upstream, interval, wait)
 
     def test_download(self) -> None:
         """Download a list and use it.

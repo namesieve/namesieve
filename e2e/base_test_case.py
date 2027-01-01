@@ -5,6 +5,7 @@ import queue
 import subprocess
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import dns.flags
@@ -13,6 +14,8 @@ import dns.query
 import dns.rcode
 import pytest
 
+from stubs.list_server import ListServer
+from stubs.pihole_server import StubPihole
 from stubs.signed import SignedZone
 from stubs.upstream import StubUpstream
 
@@ -48,6 +51,11 @@ class BaseTestCase:
     """Run the namesieve binary in a temporary directory."""
 
     dhcp = None
+    pihole = None
+    lists = None
+
+    # The records of the upstream that `serve` starts.
+    records = {}
 
     @pytest.fixture(autouse=True)
     def _workdir(self, tmp_path: Path):
@@ -124,6 +132,34 @@ class BaseTestCase:
     ) -> None:
         """Start a DHCP server that answers names."""
         self.dhcp = StubUpstream(records or {}, tcp=tcp)
+
+    def given_pihole(self, directory: Path | None = None) -> None:
+        """Start a Pi-hole API, with HTTPS if there is a directory."""
+        self.pihole = StubPihole(directory)
+
+    def given_lists(self) -> None:
+        """Start a server that has one block list."""
+        self.lists = ListServer("||ads.example.net^\n")
+
+    def config(self, upstream: int, *args, **kwargs) -> str:
+        """Return the config for `serve`. A leaf class replaces this."""
+        raise NotImplementedError
+
+    def serve(self, *args, **kwargs) -> None:
+        """Start an upstream and the server with the config of the class."""
+        if not self.upstream:
+            self.given_upstream(self.records)
+        self.when_serving(self.config(self.upstream.port, *args, **kwargs))
+
+    def restart(self, *args, **kwargs) -> None:
+        """Stop the server and start it again."""
+        self.server.terminate()
+        self.server.wait(timeout=10)
+        self.serve(*args, **kwargs)
+
+    def when_lights_out(self, *args: str) -> None:
+        """Run the lights out command."""
+        self.when_run("lights-out", "--config", "config.toml", *args)
 
     test_domain_local = False
 
@@ -202,6 +238,30 @@ class BaseTestCase:
         found = [d.to_text() for rrset in self.reply.answer for d in rrset]
         assert sorted(found) == sorted(values)
 
+    def then_resolves(
+        self,
+        name: str,
+        *values: str,
+        kind: str = "A",
+        source: str = "127.0.0.1",
+    ) -> None:
+        """Send a query and check the data of the answer."""
+        self.when_query(name, kind, source=source)
+        self.then_answers_are(*values)
+
+    def metrics(self) -> str:
+        """Read the metrics page of the server."""
+        line = next(x for x in self.server_log if x.startswith("metrics on "))
+        with urllib.request.urlopen(line.split()[-1], timeout=5) as reply:
+            return reply.read().decode()
+
+    def then_metric(self, line: str) -> None:
+        """Wait for a line of the metrics page."""
+        end = time.monotonic() + 5
+        while line not in self.metrics().splitlines():
+            assert time.monotonic() < end, self.metrics()
+            time.sleep(0.1)
+
     def then_upstream_count(self, name: str, kind: str, count: int) -> None:
         """Check how often the upstream got a query."""
         assert self.upstream.queries[(name, kind)] == count
@@ -245,5 +305,6 @@ class BaseTestCase:
             self.show_log("server log", self.server_log, self.server_lines)
         if self.upstream:
             self.upstream.stop()
-        if self.dhcp:
-            self.dhcp.stop()
+        for stub in (self.dhcp, self.pihole, self.lists):
+            if stub:
+                stub.stop()

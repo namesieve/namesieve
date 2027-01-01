@@ -16,7 +16,6 @@ from local_names.zone_signing_base_test_case import (
     ZoneSigningBaseTestCase,
     config,
 )
-from stubs.pihole_server import StubPihole
 
 
 class TestZoneSigning(ZoneSigningBaseTestCase):
@@ -44,7 +43,7 @@ class TestZoneSigning(ZoneSigningBaseTestCase):
             self.when_query_signed("home.example", kind)
             self.then_answer_is_signed(f"{ZONE} {kind}")
 
-    def test_signed_pihole(self, request: pytest.FixtureRequest) -> None:
+    def test_signed_pihole(self) -> None:
         """Sign a record that comes from Pi-hole.
 
         Given a server with a zone key and a Pi-hole record
@@ -52,10 +51,9 @@ class TestZoneSigning(ZoneSigningBaseTestCase):
         Then the address has a valid signature
         And a type without data has a signed proof
         """
-        pihole = StubPihole()
-        request.addfinalizer(pihole.stop)
-        pihole.hosts = ["192.0.2.40 tv.home.example"]
-        source = f'[leases]\nsource = "pihole"\nurl = "{pihole.url}"\n'
+        self.given_pihole()
+        self.pihole.hosts = ["192.0.2.40 tv.home.example"]
+        source = f'[leases]\nsource = "pihole"\nurl = "{self.pihole.url}"\n'
         self.serve(extra=source)
         self.when_query_signed("tv.home.example")
         self.then_answer_is_signed("tv.home.example. A")

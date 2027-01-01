@@ -1,13 +1,8 @@
 """Scenarios of the DNS listeners."""
 
-import contextlib
 import os
-import re
-import select
-import signal
 import socket
 import subprocess
-import time
 import urllib.request
 
 import dns.edns
@@ -23,7 +18,7 @@ from server.server_base_test_case import ServerBaseTestCase
 RECORDS = {("www.example.test", "A"): ["192.0.2.80"]}
 
 
-def config(upstream: int, listen: str, extra: str = "") -> str:
+def config(upstream: int, listen: str = "127.0.0.1:0", extra: str = "") -> str:
     """Return a config with one listen address."""
     return f"""
 [dns]
@@ -38,36 +33,8 @@ upstreams = ["127.0.0.1:{upstream}"]
 class TestListen(ServerBaseTestCase):
     """The listeners of the serve command."""
 
-    def serve(self, listen: str = "127.0.0.1:0", extra: str = "") -> None:
-        """Start an upstream and the server."""
-        self.given_upstream(RECORDS)
-        self.when_serving(config(self.upstream.port, listen, extra))
-
-    def connect(self) -> socket.socket:
-        """Open a TCP connection to the server."""
-        return socket.create_connection(("127.0.0.1", self.ports[0]), 5)
-
-    def udp(self, packet: bytes) -> bytes | None:
-        """Send a packet and return the reply, if there is one."""
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-            client.settimeout(2)
-            client.sendto(packet, ("127.0.0.1", self.ports[0]))
-            try:
-                return client.recv(4096)
-            except TimeoutError:
-                return None
-
-    def when_networks_change(self, networks: str) -> None:
-        """Replace the permitted networks and reload."""
-        path = self.workdir / "config.toml"
-        lines = path.read_text(encoding="utf-8").splitlines()
-        text = "\n".join(
-            f"allow_clients = {networks}" if x.startswith("allow_") else x
-            for x in lines
-        )
-        path.write_text(text, encoding="utf-8")
-        self.server.send_signal(signal.SIGHUP)
-        self.then_server_logs("config reloaded")
+    records = RECORDS
+    config = staticmethod(config)
 
     def test_reply_source(self) -> None:
         """Reply from the address that got the query.
@@ -79,15 +46,6 @@ class TestListen(ServerBaseTestCase):
         self.serve("0.0.0.0:0")
         self.when_query("www.example.test", server="127.0.0.2")
         self.then_answers_are("192.0.2.80")
-
-    def when_waiting(self, client: socket.socket, name: str) -> None:
-        """Send a query, and wait until the upstream has it."""
-        wire = dns.message.make_query(name, "A").to_wire()
-        client.sendall(len(wire).to_bytes(2, "big") + wire)
-        end = time.monotonic() + 5
-        while not self.upstream.queries[(name, "A")]:
-            assert time.monotonic() < end
-            time.sleep(0.01)
 
     def test_connection_limit(self) -> None:
         """Limit the TCP connections.
@@ -449,32 +407,6 @@ class TestListen(ServerBaseTestCase):
         self.server.wait(timeout=5)
         for end in (read, write, *errors):
             os.close(end)
-
-    def serve_with_pipe(self, stdout: int) -> tuple[int, int]:
-        """Start the server and return the ends of its standard error."""
-        read, write = os.pipe()
-        self.server = subprocess.Popen(
-            [os.environ["NAMESIEVE_BIN"], "serve", "config.toml"],
-            cwd=self.workdir,
-            stdout=stdout,
-            stderr=write,
-        )
-        log = b""
-        while not (found := re.search(rb"listening on .*:(\d+)\n", log)):
-            ready, _, _ = select.select([read], [], [], 10)
-            assert ready, f"the server does not listen: {log}"
-            log += os.read(read, 4096)
-        self.ports = [int(found[1])]
-        return read, write
-
-    @staticmethod
-    def fill(pipe: int) -> None:
-        """Write to a pipe until it is full."""
-        os.set_blocking(pipe, False)
-        with contextlib.suppress(BlockingIOError):
-            while True:
-                os.write(pipe, b"x")
-        os.set_blocking(pipe, True)
 
     def test_reload_ends_a_connection(self) -> None:
         """Do not answer on the open connection of a client that must go.

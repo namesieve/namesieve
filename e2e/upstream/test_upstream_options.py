@@ -26,12 +26,6 @@ class TestUpstreamOptions(UpstreamBaseTestCase):
         self.given_upstream(zone=SignedZone())
         self.when_serving(CONFIG.format(port=self.upstream.port))
 
-    def then_signed(self, expected: bool) -> None:
-        """Check if the reply has signatures."""
-        rrsets = self.reply.answer + self.reply.authority
-        found = any(r.rdtype == dns.rdatatype.RRSIG for r in rrsets)
-        assert found is expected
-
     def test_signatures_for_a_client_that_validates(self) -> None:
         """Pass the signatures to a client with the DO flag.
 

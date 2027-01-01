@@ -3,28 +3,19 @@
 import pytest
 
 from lists.lists_base_test_case import ListsBaseTestCase
-from operations.test_metrics import TestMetrics as Metrics
-from stubs.list_server import ListServer
-
-SECRETS = ["user7", "pass7", "token7"]
 
 
 class TestListNames(ListsBaseTestCase):
     """The user, the password and the query of a list URL are not shown."""
 
-    metrics = Metrics.metrics
-    then_metric = Metrics.then_metric
-
     @pytest.fixture(autouse=True)
     def list_server(self):
         """Serve a list for each scenario."""
-        self.lists = ListServer("||ads.example.net^\n")
+        self.given_lists()
         self.url = self.lists.url.replace("//", "//user7:pass7@")
         self.url += "?token=token7"
-        yield
-        self.lists.stop()
 
-    def config(self, *lists: str) -> str:
+    def lists_config(self, *lists: str) -> str:
         """Return a config with metrics and the given lists."""
         head = (
             '[dns]\nlisten = ["127.0.0.1:0"]\nupstreams = ["127.0.0.1:53"]\n'
@@ -34,11 +25,6 @@ class TestListNames(ListsBaseTestCase):
             f'[[lists]]\n{text}\ngroups = ["default"]\n' for text in lists
         )
 
-    def then_no_secret(self, text: str) -> None:
-        """Check that the text has no part of the secrets."""
-        for secret in SECRETS:
-            assert secret not in text, text
-
     def test_url_with_password(self) -> None:
         """Show the URL of a list without its secrets.
 
@@ -47,7 +33,7 @@ class TestListNames(ListsBaseTestCase):
         Then the metrics, the logs and explain show the URL
         And they do not show the user, the password or the token
         """
-        self.when_serving(self.config(f'url = "{self.url}"'))
+        self.when_serving(self.lists_config(f'url = "{self.url}"'))
         self.when_query("ads.example.net")
         self.then_answers_are("0.0.0.0")
         name = self.lists.url
@@ -70,7 +56,7 @@ class TestListNames(ListsBaseTestCase):
         Then the warning has the URL without the secrets
         """
         self.lists.status = 500
-        self.when_serving(self.config(f'url = "{self.url}"'))
+        self.when_serving(self.lists_config(f'url = "{self.url}"'))
         log = "".join(self.server_log)
         assert f"http status: 500): {self.lists.url}\n" in log
         assert f"list not loaded: {self.lists.url} (no copy yet)" in log
@@ -85,7 +71,7 @@ class TestListNames(ListsBaseTestCase):
         """
         self.lists.status = 302
         self.lists.location = "/a b?token=token7"
-        self.when_serving(self.config(f'url = "{self.url}"'))
+        self.when_serving(self.lists_config(f'url = "{self.url}"'))
         log = "".join(self.server_log)
         assert "download failed (" in log
         self.then_no_secret(log)
@@ -98,7 +84,7 @@ class TestListNames(ListsBaseTestCase):
         Then each has the number of the list in its name
         """
         self.when_serving(
-            self.config(f'url = "{self.url}"', f'url = "{self.url}2"')
+            self.lists_config(f'url = "{self.url}"', f'url = "{self.url}2"')
         )
         for number in (1, 2):
             name = f"{self.lists.url} (list {number})"
@@ -112,7 +98,7 @@ class TestListNames(ListsBaseTestCase):
         Then the metrics show only the name
         """
         url = self.lists.url.replace("/list", "/token7/list")
-        self.when_serving(self.config(f'name = "ads"\nurl = "{url}"'))
+        self.when_serving(self.lists_config(f'name = "ads"\nurl = "{url}"'))
         self.when_query("ads.example.net")
         self.then_metric('namesieve_blocks_total{source="ads"} 1')
         self.then_metric('namesieve_list_entries{list="ads"} 1')
@@ -136,7 +122,7 @@ class TestListNames(ListsBaseTestCase):
         Then the logs and the metrics show only the number of the list
         """
         url = f"http://{user}@127.0.0.1:1/list"
-        self.when_serving(self.config(f'url = "{url}"'))
+        self.when_serving(self.lists_config(f'url = "{url}"'))
         self.then_metric('namesieve_list_download_ok{list="list 1"} 0')
         self.then_no_secret(self.metrics() + "".join(self.server_log))
 
@@ -176,7 +162,7 @@ class TestListNames(ListsBaseTestCase):
         When the user checks the config
         Then the error does not show the secrets
         """
-        self.given_config(self.config(line))
+        self.given_config(self.lists_config(line))
         self.when_run("check", "config.toml")
         self.then_exit_code(1)
         self.then_error_has("error: ")

@@ -2,11 +2,7 @@
 
 import pytest
 
-from clients.clients_base_test_case import ClientsBaseTestCase
-from stubs.pihole_server import StubPihole
-
-DEVICE = "02:00:00:00:00:09"
-ADDRESS = "127.0.0.9"
+from clients.clients_base_test_case import ADDRESS, DEVICE, ClientsBaseTestCase
 
 RECORDS = {
     ("safe.example", "A"): ["192.0.2.10"],
@@ -63,23 +59,8 @@ class TestTrial(ClientsBaseTestCase):
     @pytest.fixture(autouse=True)
     def pihole_server(self):
         """Serve the leases of the test device."""
-        self.pihole = StubPihole()
+        self.given_pihole()
         self.pihole.lease(ADDRESS, DEVICE, "tablet")
-        yield
-        self.pihole.stop()
-
-    def when_device_asks(
-        self, name: str, kind: str = "A", tcp: bool = False
-    ) -> None:
-        """Send a query from the address of the test device."""
-        self.when_query(name, kind, source=ADDRESS, tcp=tcp)
-
-    def when_lights_out(self, switch: str) -> None:
-        """Switch lights out of the tier of the device."""
-        self.when_run(
-            "lights-out", "--config", "config.toml", f"--{switch}", "kids"
-        )
-        self.then_exit_code(0)
 
     def test_one_device(self) -> None:
         """Use the server from one test device.
@@ -111,11 +92,13 @@ class TestTrial(ClientsBaseTestCase):
         self.when_query("video.example.com")
         self.then_answers_are("192.0.2.12")
 
-        self.when_lights_out("enable")
+        self.when_lights_out("--enable", "kids")
+        self.then_exit_code(0)
         self.when_device_asks("safe.example")
         self.then_answers_are("0.0.0.0")
         self.when_device_asks("school.example.com")
         self.then_answers_are("192.0.2.13")
-        self.when_lights_out("disable")
+        self.when_lights_out("--disable", "kids")
+        self.then_exit_code(0)
         self.when_device_asks("safe.example")
         self.then_answers_are("192.0.2.10")
