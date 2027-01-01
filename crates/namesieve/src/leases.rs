@@ -163,11 +163,9 @@ impl Watch {
         Arc::clone(&self.map.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Note a query of a client. An unknown client gets an early read.
-    pub fn seen(&self, client: IpAddr, map: &LeaseMap) {
-        if let Some(wake) = &self.wake
-            && map.mac(client).is_none()
-        {
+    /// Request an early read for a client without a MAC address.
+    pub fn read_early(&self) {
+        if let Some(wake) = &self.wake {
             // A request that waits is sufficient.
             let _ = wake.try_send(());
         }

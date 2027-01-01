@@ -11,6 +11,7 @@ use crate::leases::Watch;
 use crate::lights::Switches;
 use crate::log;
 use crate::metrics;
+use crate::neighbors::Neighbors;
 use crate::querylog;
 use crate::slots::{self, Slots};
 use crate::upstream::Upstreams;
@@ -51,6 +52,9 @@ const MAX_UDP: u16 = 1232;
 static FORWARDS: LazyLock<Slots> = LazyLock::new(|| Slots::new(slots::MAX_TOTAL, slots::MAX_PER_CLIENT));
 /// One query at a time makes signatures, so that they use one CPU core at most.
 static SIGNING: Semaphore = Semaphore::const_new(1);
+
+/// The MAC addresses of the IPv6 clients. A reload keeps them.
+static NEIGHBORS: LazyLock<Neighbors> = LazyLock::new(Neighbors::default);
 
 /// The engine of the lists that are in use. The downloader replaces it.
 pub type SharedEngine = Arc<RwLock<Arc<Engine>>>;
@@ -210,7 +214,15 @@ impl Handler {
 
     async fn resolve(&self, query: &Query, name: &str, client: IpAddr, flags: Flags) -> Reply {
         let leases = self.leases.map();
-        self.leases.seen(client, &leases);
+        let clients = self.config.clients();
+        let mut mac = leases.mac(client);
+        if mac.is_none() {
+            // Also for a client that the neighbor table has: a new lease can give its name.
+            self.leases.read_early();
+            if clients.needs_mac(client) {
+                mac = NEIGHBORS.mac(client).await;
+            }
+        }
         if let Some(zone) = &self.keys.zone
             && query.name() == zone.apex()
         {
@@ -253,7 +265,7 @@ impl Handler {
             let code = if self.exists(name) { ResponseCode::NoError } else { ResponseCode::NXDomain };
             return Reply::local(empty(code), "local name");
         }
-        let groups = self.config.clients().groups(&ClientId { ip: Some(client), mac: leases.mac(client) });
+        let groups = clients.groups(&ClientId { ip: Some(client), mac });
         let query_type = match query.query_type() {
             RecordType::A => QueryType::A,
             RecordType::AAAA => QueryType::Aaaa,

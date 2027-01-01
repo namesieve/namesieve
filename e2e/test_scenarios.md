@@ -496,6 +496,29 @@ A group in lights out gets only its allowed names.
 - When root runs the lights out command
 - Then the output of the command has no control character
 
+### TestNeighbors
+
+The neighbor table gives the MAC address of an IPv6 client.
+
+#### Find the group of an IPv6 client by the neighbor table.
+
+- Given a configured device and another device in the table
+- When each one asks for a listed name from its IPv6 address
+- Then only the configured device gets the reply of its group
+- And the explain command finds the same group
+
+#### Find a device that changes its IPv6 address.
+
+- Given a server that read the table
+- When a configured device gets a new address
+- Then the device gets the reply of its group
+
+#### Read the leases early for a device that only the table has.
+
+- Given a device in the neighbor table and a lease that starts later
+- When the device sends a query from its IPv6 address
+- Then the server reads the leases before the next interval
+
 ### TestTrial
 
 A test device gets the policy of its tier.

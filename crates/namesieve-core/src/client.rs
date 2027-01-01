@@ -17,6 +17,12 @@ pub struct MacAddr([u8; 6]);
 #[error("invalid MAC address: {0:?}")]
 pub struct MacError(String);
 
+impl From<[u8; 6]> for MacAddr {
+    fn from(bytes: [u8; 6]) -> MacAddr {
+        MacAddr(bytes)
+    }
+}
+
 impl FromStr for MacAddr {
     type Err = MacError;
 
@@ -65,6 +71,11 @@ impl ClientTable {
         });
         let by_mac = || client.mac.and_then(|mac| self.macs.get(&mac));
         by_ip.map(|(_, groups)| groups).or_else(by_mac).unwrap_or(&self.default)
+    }
+
+    /// If the MAC address of a client can change its groups.
+    pub fn needs_mac(&self, ip: IpAddr) -> bool {
+        !self.macs.is_empty() && !self.subnets.iter().any(|(net, _)| net.contains(&ip))
     }
 
     /// Each configured client: its text, and a sender that it matches.
@@ -127,6 +138,14 @@ mod tests {
         assert_eq!(names(Some("198.51.100.1"), mac), ["older"]);
         assert_eq!(names(Some("198.51.100.1"), None), ["default"]);
         assert_eq!(names(None, mac), ["older"]);
+    }
+
+    #[test]
+    fn only_a_client_without_an_ip_entry_needs_a_mac_address() {
+        let needs =
+            |text: &str, ip: &str| Config::parse(text).unwrap().clients().needs_mac(ip.parse().unwrap());
+        assert!(needs(CONFIG, "2001:db8::1") && !needs(CONFIG, "192.0.2.99"));
+        assert!(!needs("[groups.default]", "2001:db8::1"));
     }
 
     #[test]

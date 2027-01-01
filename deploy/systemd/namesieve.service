@@ -58,7 +58,8 @@ ProtectProc=invisible
 ProcSubset=pid
 RemoveIPC=yes
 
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK reads the neighbor table of the host, which has the MAC addresses of the IPv6 clients.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

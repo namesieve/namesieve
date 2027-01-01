@@ -6,6 +6,9 @@ TRIVY_IMAGE := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5
 COMMIT := $(shell git describe --always --dirty --abbrev=40 --match=-none 2>/dev/null)
 RUN = mkdir -p .cache/home && docker run --rm -e BUILD_COMMIT=$(COMMIT) -u $(shell id -u):$(shell id -g) -v $(CURDIR):/work -w /work -e HOME=/work/.cache/home
 
+# The tests of the neighbor table change the network of their container. Only root can do this.
+NETWORK = --cap-add NET_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=0 -e E2E_NETWORK=1
+
 .PHONY: ci release lint test fmt bench build lock audit cargo-audit e2e e2e-docs e2e-release release-sign
 
 ci: ## All CI checks
@@ -25,6 +28,7 @@ fmt:
 e2e: ## End-to-end tests
 	$(RUN) $(RUST_IMAGE) scripts/ci/rust-checks.sh bin
 	$(RUN) $(UV_IMAGE) scripts/ci/e2e.sh
+	$(subst -u $(shell id -u):$(shell id -g),-u 0 $(NETWORK),$(RUN)) $(UV_IMAGE) scripts/ci/e2e.sh network
 
 e2e-docs: ## Format the tests and write test_scenarios.md
 	$(RUN) $(UV_IMAGE) scripts/ci/e2e.sh docs
