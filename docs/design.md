@@ -572,7 +572,7 @@ If the release has the two rules, remove `[patch.crates-io]` and this section, a
 
 Known limit: `hickory` 0.26.4 does not support the signature algorithm ED448 (algorithm 16, RFC 9904 asks validators to support it). A zone that has only ED448 keys is treated as not signed: its answers are valid and have no AD flag. This is correct for an algorithm that is not known. Add a test and remove this limit when `hickory` supports the algorithm.
 
-Known limit: `hickory` does not check the proof that the target of a CNAME record has no record of the asked type. Such a reply, with NXDOMAIN or without data, has no AD flag. A query for the target itself has the full check.
+Known limit: `hickory` does not check the proof that the target of a CNAME record has no record of the asked type. Such a reply has no AD flag. The same is true for each NXDOMAIN reply with answer records, because the response code has no signature. A query for the target itself has the full check.
 
 ### Negative trust anchors
 
