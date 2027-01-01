@@ -15,7 +15,7 @@ node)
     export UV_PYTHON=3.14
     chmod +x "$NAMESIEVE_BIN"
     # release.sh checks the version. Only other builds end with -dev.
-    set -- --deselect test_check.py::TestCheck::test_version
+    set -- --deselect cli/test_check.py::TestCheck::test_version
     ;;
 esac
 cd e2e
