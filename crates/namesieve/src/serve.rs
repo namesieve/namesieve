@@ -238,7 +238,7 @@ async fn wait_for_stop(
                 None => running = Some(start_reload()),
             },
             _ = async { running.as_mut()?.await.ok() }, if running.is_some() => {
-                running = std::mem::take(&mut again).then(&start_reload);
+                running = std::mem::take(&mut again).then(start_reload);
             }
         }
     }
