@@ -30,7 +30,7 @@ These rules apply to each person and each AI agent that changes this repo.
 ## Dependencies
 
 - Pin each dependency by hash (see "Dependencies" in the design).
-- Change `Cargo.lock` with `make lock`. No known CVEs.
+- Change `Cargo.lock` with `make lock`, or with a pull request of Dependabot. No known CVEs.
 
 ## Code
 

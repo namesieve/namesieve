@@ -1,6 +1,6 @@
 //! Counters for Prometheus, and the page that shows them.
 //!
-//! A domain name is never a label.
+//! A domain name that a client asks for is never a label. The name of a client is one.
 
 use crate::handler::Current;
 use crate::lists;
@@ -34,23 +34,33 @@ struct Histogram {
     sum: f64,
 }
 
+/// What one client asked.
+#[derive(Clone, Default)]
+struct Client {
+    queries: u64,
+    blocked: u64,
+    /// Number of the last query.
+    last: u64,
+}
+
 /// The queries of each client that was active last.
 #[derive(Clone, Default)]
 struct Clients {
-    /// Count and number of the last query of each client.
-    counts: BTreeMap<IpAddr, (u64, u64)>,
+    counts: BTreeMap<IpAddr, Client>,
     queries: u64,
 }
 
 impl Clients {
-    fn count(&mut self, client: IpAddr) {
+    fn count(&mut self, client: IpAddr, blocked: bool) {
         self.queries += 1;
         if self.counts.len() >= MAX_CLIENTS && !self.counts.contains_key(&client) {
-            let idle = self.counts.iter().min_by_key(|(_, (_, last))| *last).map(|(&ip, _)| ip);
+            let idle = self.counts.iter().min_by_key(|(_, client)| client.last).map(|(&ip, _)| ip);
             idle.map(|ip| self.counts.remove(&ip));
         }
         let entry = self.counts.entry(client).or_default();
-        *entry = (entry.0 + 1, self.queries);
+        entry.queries += 1;
+        entry.blocked += u64::from(blocked);
+        entry.last = self.queries;
     }
 }
 
@@ -59,6 +69,8 @@ struct Counters {
     clients: Clients,
     /// By record type and result.
     queries: BTreeMap<(&'static str, &'static str), u64>,
+    /// By protocol and IP version of the client.
+    transports: BTreeMap<(&'static str, &'static str), u64>,
     blocks: BTreeMap<String, u64>,
     /// By the source of the answer: `cache` or `upstream`.
     latency: BTreeMap<&'static str, Histogram>,
@@ -85,6 +97,8 @@ struct Counters {
     udp_limited: u64,
 }
 
+/// Unix time of the start of the server.
+static STARTED: LazyLock<u64> = LazyLock::new(now);
 static COUNTERS: LazyLock<Mutex<Counters>> = LazyLock::new(Mutex::default);
 
 fn counters() -> MutexGuard<'static, Counters> {
@@ -96,9 +110,11 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-pub fn query(client: IpAddr, kind: &'static str, result: &'static str) {
+pub fn query(client: IpAddr, protocol: &'static str, kind: &'static str, result: &'static str) {
+    let family = if client.is_ipv4() { "ipv4" } else { "ipv6" };
     let mut counters = counters();
-    counters.clients.count(client);
+    counters.clients.count(client, result == "blocked");
+    *counters.transports.entry((protocol, family)).or_default() += 1;
     *counters.queries.entry((kind, result)).or_default() += 1;
 }
 
@@ -198,7 +214,14 @@ fn list_ages(config: &Config, config_path: &Path) -> BTreeMap<String, u64> {
 }
 
 /// The page in the text format of Prometheus.
-fn page(config: &Config, config_path: &Path, cache_entries: usize) -> String {
+///
+/// `name` gives the name of a client.
+fn page(
+    config: &Config,
+    config_path: &Path,
+    cache_entries: usize,
+    name: impl Fn(IpAddr) -> Option<String>,
+) -> String {
     let ages = list_ages(config, config_path);
     // A copy, so that queries do not wait while the page is made.
     let counters = counters().clone();
@@ -218,9 +241,21 @@ fn page(config: &Config, config_path: &Path, cache_entries: usize) -> String {
         (format!("{{type=\"{kind}\",result=\"{result}\"}}"), count.to_string())
     });
     metric("namesieve_queries_total", "counter", queries.collect());
-    let clients = counters.clients.counts.iter();
-    let clients = clients.map(|(client, &(count, _))| by("client", &client.to_string(), count));
-    metric("namesieve_client_queries_total", "counter", clients.collect());
+    let transports = counters.transports.iter().map(|((protocol, family), count)| {
+        (format!("{{protocol=\"{protocol}\",family=\"{family}\"}}"), count.to_string())
+    });
+    metric("namesieve_transport_queries_total", "counter", transports.collect());
+    let clients = &counters.clients.counts;
+    let queries = clients.iter().map(|(ip, client)| by("client", &ip.to_string(), client.queries));
+    metric("namesieve_client_queries_total", "counter", queries.collect());
+    let blocked = clients.iter().map(|(ip, client)| by("client", &ip.to_string(), client.blocked));
+    metric("namesieve_client_blocked_total", "counter", blocked.collect());
+    // Each client has a row, so that a join in a query loses no client.
+    let names = clients.keys().map(|&ip| {
+        let shown = name(ip).unwrap_or_else(|| ip.to_string());
+        (format!("{{client=\"{ip}\",name=\"{}\"}}", label(&shown)), "1".to_owned())
+    });
+    metric("namesieve_client_info", "gauge", names.collect());
     let blocks = counters.blocks.iter().map(|(source, &count)| by("source", source, count));
     metric("namesieve_blocks_total", "counter", blocks.collect());
     metric("namesieve_cache_hits_total", "counter", one(counters.cache_hits));
@@ -257,6 +292,11 @@ fn page(config: &Config, config_path: &Path, cache_entries: usize) -> String {
     metric("namesieve_clients_refused_total", "counter", refused.collect());
     metric("namesieve_udp_limited_total", "counter", one(counters.udp_limited));
 
+    let build =
+        format!("{{version=\"{}\",commit=\"{}\"}}", label(crate::VERSION), label(env!("BUILD_COMMIT")));
+    metric("namesieve_build_info", "gauge", vec![(build, "1".to_owned())]);
+    metric("namesieve_start_time_seconds", "gauge", one(*STARTED));
+
     let _ = writeln!(page, "# TYPE namesieve_answer_seconds histogram");
     for (from, histogram) in &counters.latency {
         let name = "namesieve_answer_seconds";
@@ -272,6 +312,7 @@ fn page(config: &Config, config_path: &Path, cache_entries: usize) -> String {
 
 /// Answer `GET /metrics`.
 pub async fn serve(listener: TcpListener, current: Arc<Current>, config_path: std::path::PathBuf) {
+    LazyLock::force(&STARTED);
     let scrapes = Arc::new(Semaphore::new(MAX_SCRAPES));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -282,7 +323,8 @@ pub async fn serve(listener: TcpListener, current: Arc<Current>, config_path: st
         let handler = Arc::clone(&current.read().unwrap_or_else(PoisonError::into_inner));
         let path = config_path.clone();
         tokio::spawn(async move {
-            let body = || page(handler.config(), &path, handler.cache_entries());
+            let name = |client| handler.client_name(client);
+            let body = || page(handler.config(), &path, handler.cache_entries(), name);
             // An error here is an error of the scraper.
             let _ = tokio::time::timeout(TIMEOUT, answer(stream, body)).await;
             drop(permit);
@@ -322,13 +364,14 @@ mod tests {
         let ip = |n: usize| IpAddr::from([10, 0, (n / 256) as u8, (n % 256) as u8]);
         let mut clients = Clients::default();
         for n in 0..MAX_CLIENTS {
-            clients.count(ip(n));
+            clients.count(ip(n), false);
         }
-        clients.count(ip(0));
-        clients.count(ip(MAX_CLIENTS));
+        clients.count(ip(0), true);
+        clients.count(ip(MAX_CLIENTS), false);
         assert_eq!(clients.counts.len(), MAX_CLIENTS);
         assert!(!clients.counts.contains_key(&ip(1)));
-        assert_eq!(clients.counts[&ip(0)].0, 2);
-        assert_eq!(clients.counts[&ip(MAX_CLIENTS)].0, 1);
+        assert_eq!(clients.counts[&ip(0)].queries, 2);
+        assert_eq!(clients.counts[&ip(0)].blocked, 1);
+        assert_eq!(clients.counts[&ip(MAX_CLIENTS)].queries, 1);
     }
 }
