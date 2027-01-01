@@ -112,15 +112,14 @@ class TestMetrics(OperationsBaseTestCase):
         Then the metrics page has the name of the first client
         And the address of the second client as its name
         """
-        pihole = StubPihole()
-        pihole.lease("127.0.0.2", "02:00:00:00:00:02", "Desk")
-        self.serve(f'[leases]\nsource = "pihole"\nurl = "{pihole.url}"\n')
+        self.given_pihole()
+        self.pihole.lease("127.0.0.2", "02:00:00:00:00:02", "Desk")
+        self.serve(f'[leases]\nsource = "pihole"\nurl = "{self.pihole.url}"\n')
         self.when_query("nas.home.example", source="127.0.0.2")
         self.when_query("nas.home.example", source="127.0.0.3")
         info = "namesieve_client_info"
         self.then_metric(f'{info}{{client="127.0.0.2",name="desk"}} 1')
         self.then_metric(f'{info}{{client="127.0.0.3",name="127.0.0.3"}} 1')
-        pihole.stop()
 
     def test_build(self) -> None:
         """Show the version and the start time.
