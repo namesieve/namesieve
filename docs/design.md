@@ -253,7 +253,7 @@ Behavior:
 2. If an unknown IP address sends a query, request one early read. Limit early reads to one every 5 seconds.
 3. An active lease has priority over a static reservation for the same IP address.
 4. If the API fails, keep the last map in memory and on disk. Remove each entry 10 minutes after its lease expires. A reply with more than 10,000 leases, or with more than 20,000 fields in the reservations, is also an error.
-5. If no entry exists, use the `default` group. Make this group the strictest tier.
+5. If no entry exists, use the neighbor table for an IPv6 client (see "IPv6 clients"). If this has no entry, use the `default` group. Make this group the strictest tier.
 6. A device name answers A, AAAA and PTR, also with `dns.local_domain` appended. A local record has priority. A name with a dot from a device is ignored.
 7. A device selects its own name, so the name of a lease is ignored, with a warning, in these cases:
    - A reservation has the name, and it is not for this device. The MAC addresses must be equal. If one of the two has no MAC address (a reservation by client identifier, or a DHCPv6 lease), the address must be equal. A reservation with a full name counts with its first label, as in dnsmasq.
@@ -279,6 +279,24 @@ Known limits:
 - A device that changes its private MAC address becomes unknown. Pi-hole has the same limit.
 - A new device can get the `default` tier for its first queries.
 - DHCP continues to use dnsmasq, which is C code. The lease source is one Rust trait, so another DHCP server can replace it later.
+
+### IPv6 clients
+
+A DHCPv4 lease has no IPv6 address, and a device selects its IPv6 addresses itself. For an IPv6 client without a lease, `namesieve` finds the MAC address in the neighbor table of its host, as Pi-hole does. This also works without `[leases]`, and needs no privilege.
+
+- It reads the table only if the config has a MAC address, and no IP address or subnet entry matches the client.
+- The kernel gives the full table (`RTM_GETNEIGH`). An unknown client causes a read, but at most one each 0.1 seconds. A known client causes a read after 5 seconds.
+- The host forgets a quiet device. `namesieve` keeps the device for 10 minutes after the table had it for the last time. A new entry for the address replaces the old one at once.
+- If an address has two MAC addresses, the device is not known. Two networks can have the same link-local address.
+- If the read fails, there is one warning, and the devices that are known stay. The systemd unit must permit `AF_NETLINK`.
+- `explain` reads the table of the host on which it runs.
+
+Known limits:
+
+- The device must be on a network of the host. Behind a router, configure the subnet.
+- `dns.allow_clients` refuses a global IPv6 address by default. Add the prefix of the network if the devices use one.
+- In a container, the table is that of the container. Use the network of the host.
+- A device can send a false MAC address. The same is true for DHCP.
 
 ### Local DNS records of Pi-hole
 

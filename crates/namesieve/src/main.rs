@@ -15,6 +15,7 @@ mod listen;
 mod lists;
 mod log;
 mod metrics;
+mod neighbors;
 mod padding;
 mod peer;
 mod policy;
