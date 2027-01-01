@@ -727,7 +727,7 @@ Acceptance: `compare` uses at least 1,000 names in all tiers. It has no differen
 - The names of the groups. A group of the config that Pi-hole does not have is a difference.
 - The decision of each set of groups for each name. It does not compare special domains, CNAME targets or lights out.
 
-CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`). On GitHub, a workflow runs only the unit tests (`make test`) for each pull request and each change of `main`.
+CI runs format, `clippy`, tests, the end-to-end tests and a dependency audit with no known CVEs (`make ci`). On GitHub, workflows run the unit tests (`make test`), the end-to-end tests (`make e2e`) and `make cargo-audit` for each pull request and each change of `main`. They do not run the format check of the Rust code, `clippy` and the Trivy scan.
 
 ## Milestones
 
