@@ -498,6 +498,7 @@ Forward queries to plain or DoT servers. The `unbound` upstream of a Pi-hole hos
 | All records validate | The answer. The AD flag is set if the client sends AD or DO. |
 | A zone that is not signed | The answer, without AD |
 | A zone with only RSASHA1 (RFC 9905) | The answer, without AD |
+| A CNAME record whose target has no record of the asked type | The answer, without AD (see "Known limits") |
 | A signature is wrong or absent in a signed zone | SERVFAIL, if there is no expired answer. It is not cached. |
 | The reply is larger than 16 KiB without name compression, or needs too much signature work | SERVFAIL, the same as for a wrong signature |
 | The client sends CD | The data as the upstream sends it, without AD. The cache is not used, also with DNSSEC off. |
@@ -541,30 +542,37 @@ RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures 
 
 ### Our fork of `hickory`
 
-`Cargo.toml` uses [our fork](https://github.com/namesieve/hickory-dns/tree/namesieve-0.26) of `hickory` 0.26.4, fixed to one commit. The fork has the license of `hickory` (MIT or Apache 2.0) and one change:
+`Cargo.toml` uses [our fork](https://github.com/namesieve/hickory-dns/tree/namesieve-0.26) of `hickory` 0.26.4, fixed to one commit. The fork has the license of `hickory` (MIT or Apache 2.0) and two changes.
+
+The zone of the signer:
 
 - RFC 4035, section 5.3.1: the signer of a record set must be the zone that contains it. `hickory` accepted each zone above the name, so the key of a parent zone could sign a name below a delegation. Now such an answer gets SERVFAIL, or has no AD flag if the zone of the name is not secure.
 - To find the zone, the validator sends one NS query for a name below the apex of the signer. It does not depend on the number of labels. CNAME, DS and NSEC records start one label higher, and need no query in most cases. This costs one more round trip to the upstream for a new name, and only with `dnssec = true`.
 - The reply of the NS query is not validated, so it is only a hint. The validated DS set decides. If the upstream fails for the NS query, the answer stays valid.
 
+Wildcard answers:
+
+- RFC 4035, section 5.3.4: a record set that comes from a wildcard needs a proof that no closer name exists. `hickory` 0.26.4 refused the correct proof of a zone that uses NSEC. It also did this if the query name has a CNAME record to such a name.
+- The change is the fix of `hickory` ([PR #4055](https://github.com/hickory-dns/hickory-dns/pull/4055), merged 2026-11-06, not in 0.26.4), with the functions of 0.26.4. The next minor release of `hickory` has it. Then do not move this change.
+
 Trivy checks the versions of the fork as those of `hickory`.
 
-For a new `hickory` release, first look if it has the rule. If it does not have the rule, move the change:
+For a new `hickory` release, first look if it has the two rules. Move the change of each rule that it does not have:
 
 1. In a clone of the fork, get the release tag from `hickory-dns/hickory-dns`. Make a new branch `namesieve-<major.minor>` from the tag. For a patch release, add the version to the name of the branch.
-2. Cherry-pick our commit. Run the tests of `crates/net`, with the tests of the rule in `crates/net/src/dnssec/handle_tests.rs`. Make sure that these tests fail without the change.
-3. Push the new branch. Do not delete or force-push the old branch: older versions of `namesieve` build from its commit.
+2. Cherry-pick our commits for these rules. Run the tests of `crates/net`, with the tests of the rules in `crates/net/src/dnssec/handle_tests.rs`. Make sure that these tests fail without the change.
+3. Push the new branch. Do not delete or force-push the old branch: older versions of `namesieve` build from its commits.
 4. In `Cargo.toml`, set the new version of the `hickory` crates and the new `rev` in all lines of `[patch.crates-io]`. Run `make lock`.
-5. Make sure that each `hickory` crate in `Cargo.lock` has the fork as its `source`. If the version of the fork does not match, Cargo gives only a warning (`Patch ... was not used in the crate graph`) and uses the crate without the rule.
+5. Make sure that each `hickory` crate in `Cargo.lock` has the fork as its `source`. If the version of the fork does not match, Cargo gives only a warning (`Patch ... was not used in the crate graph`) and uses the crate without the rules.
 6. Look at "Rules that `hickory` 0.26.4 does not have" and "Known limits" again, and change the version and the links in this section. Run `make ci`.
 
-If the release has the rule, remove `[patch.crates-io]` and this section, and run `make lock` and `make ci`. First run the tests of the rule from our commit against the release.
+If the release has the two rules, remove `[patch.crates-io]` and this section, and run `make lock` and `make ci`. First run the tests of the rules from our commits against the release.
 
 ### Known limits
 
 Known limit: `hickory` 0.26.4 does not support the signature algorithm ED448 (algorithm 16, RFC 9904 asks validators to support it). A zone that has only ED448 keys is treated as not signed: its answers are valid and have no AD flag. This is correct for an algorithm that is not known. Add a test and remove this limit when `hickory` supports the algorithm.
 
-Known defect: a correct wildcard answer from a zone that uses NSEC gets SERVFAIL. The fix is in `hickory` ([PR #4055](https://github.com/hickory-dns/hickory-dns/pull/4055), merged 2026-11-06), but not in version 0.26.4. Upgrade when a release has it, then remove the expected-failure marks in `e2e/test_dnssec.py`.
+Known limit: `hickory` does not check the proof that the target of a CNAME record has no record of the asked type. Such a reply has no AD flag. The same is true for each NXDOMAIN reply with answer records, because the response code has no signature. A query for the target itself has the full check.
 
 ### Negative trust anchors
 

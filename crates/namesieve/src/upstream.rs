@@ -147,9 +147,10 @@ impl Upstreams {
     /// A client that validates for itself needs the signatures (RFC 4035 section 3.2.1).
     /// The second value is false if the query had no EDNS, and so no DO flag.
     pub async fn ask_signed(&self, query: Query, checking_disabled: bool, dnssec_ok: bool) -> (Answer, bool) {
-        let name = query.name().clone();
+        let (name, kind) = (query.name().clone(), query.query_type());
         let (mut answer, edns) = self.ask_servers(query, checking_disabled, dnssec_ok).await;
         answer.keep_related(&name);
+        answer.secure &= !has_open_end(&answer, kind);
         answer.tidy_ttls();
         (answer, edns)
     }
@@ -490,6 +491,15 @@ fn validated(response: &DnsResponse, shown: Option<&Name>) -> Answer {
     answer(response, secure)
 }
 
+/// If the answer has records, but also says that the last name of its CNAME chain does not exist or has
+/// no record of the asked type. `hickory` does not check the proof of this. The response code has no
+/// signature, so NXDOMAIN with records is never proven.
+fn has_open_end(answer: &Answer, asked: RecordType) -> bool {
+    let has = |kind| answer.answers.iter().any(|record| record.record_type() == kind);
+    let missing = answer.code == ResponseCode::NXDomain && !answer.answers.is_empty();
+    missing || (asked != RecordType::ANY && has(RecordType::CNAME) && !has(asked))
+}
+
 /// If a signature that proved the answer uses RSASHA1 or RSASHA1-NSEC3-SHA1 (RFC 9905). This is for a
 /// zone that also has a DS record or a trust anchor for another algorithm.
 fn uses_sha1(response: &DnsResponse) -> bool {
@@ -578,7 +588,7 @@ mod tests {
     use super::*;
     use hickory_resolver::proto::dnssec::Algorithm;
     use hickory_resolver::proto::op::OpCode;
-    use hickory_resolver::proto::rr::rdata::A;
+    use hickory_resolver::proto::rr::rdata::{A, CNAME};
     use hickory_resolver::proto::rr::{Name, RData};
 
     fn response(proof: Proof) -> DnsResponse {
@@ -622,6 +632,27 @@ mod tests {
             assert_eq!((answer.code, answer.answers.len(), answer.secure), (ResponseCode::NoError, 2, false));
         }
         assert!(signed_answer(Algorithm::RSASHA256, Proof::Secure).secure);
+    }
+
+    #[test]
+    fn a_denial_after_records_is_not_proven() {
+        let name = Name::from_ascii("a.example.").unwrap();
+        let alias = Record::from_rdata(name.clone(), 60, RData::CNAME(CNAME(name)));
+        let address = response(Proof::Secure).answers[0].clone();
+        let open = |code, answers: &[&Record], asked| {
+            let answers = answers.iter().map(|&record| record.clone()).collect();
+            has_open_end(&Answer { code, answers, authorities: Vec::new(), secure: true }, asked)
+        };
+        let (found, missing) = (ResponseCode::NoError, ResponseCode::NXDomain);
+        assert!(open(found, &[&alias], RecordType::A));
+        assert!(!open(found, &[&alias, &address], RecordType::A));
+        assert!(!open(found, &[&alias], RecordType::CNAME) && !open(found, &[&alias], RecordType::ANY));
+        // A false response code.
+        for asked in [RecordType::A, RecordType::CNAME, RecordType::ANY] {
+            assert!(open(missing, &[&alias, &address], asked));
+        }
+        // A denial without records has the full check.
+        assert!(!open(missing, &[], RecordType::A) && !open(found, &[], RecordType::A));
     }
 
     #[test]

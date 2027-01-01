@@ -511,7 +511,6 @@ class TestDnssec(UpstreamBaseTestCase):
             self.then_authentic(True)
             assert not any(query.done() for query in slow)
 
-    @pytest.mark.xfail(strict=True, reason="known NSEC defect")
     def test_wildcard_answer(self) -> None:
         """Validate a name that comes from a wildcard.
 
@@ -524,18 +523,48 @@ class TestDnssec(UpstreamBaseTestCase):
         self.then_answers_are(ADDRESS)
         self.then_authentic(True)
 
-    @pytest.mark.xfail(strict=True, reason="known NSEC defect")
     def test_alias_to_wildcard(self) -> None:
         """Validate a CNAME to a name that comes from a wildcard.
 
         Given a signed CNAME to a name below a signed wildcard
         When a client asks for the first name
-        Then the reply has the address
+        Then the reply has the address and the AD flag
         """
         self.serve()
         self.when_query("alias.signed.test", ad=True)
         self.then_code_is("NOERROR")
         self.then_answers_are("x.wild.signed.test.", ADDRESS)
+        self.then_authentic(True)
+
+    def test_wildcard_answer_for_existing_name(self) -> None:
+        """Refuse a wildcard answer for a name that exists.
+
+        Given an attacker that sends a signed wildcard record for a name
+        And the NSEC record of this name, which shows that the name exists
+        When a client asks for the name
+        Then the reply is SERVFAIL
+        """
+        self.serve()
+        self.when_query("zzz.wild.signed.test", ad=True)
+        self.then_code_is("SERVFAIL")
+        self.then_answers_are()
+
+    def test_alias_to_missing_name(self) -> None:
+        """Do not mark a CNAME to a name that does not exist as authentic.
+
+        Given a signed CNAME to a name that does not exist
+        When a client asks for the address of the first name
+        Then the reply is NXDOMAIN with the CNAME and no AD flag
+        And the CNAME record itself has the AD flag
+        """
+        self.serve()
+        self.when_query("dangling.signed.test", ad=True)
+        self.then_code_is("NXDOMAIN")
+        self.then_answers_are("none.signed.test.")
+        self.then_authentic(False)
+        self.when_query("dangling.signed.test", "CNAME", ad=True)
+        self.then_answers_are("none.signed.test.")
+        self.then_authentic(True)
 
     @pytest.mark.parametrize("names", [True, False])
     def test_names_in_warnings(self, names: bool) -> None:

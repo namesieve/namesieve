@@ -80,6 +80,12 @@ class SignedZone:
             target = f"x.wild.{APEX}"
             self._add(reply.answer, self._set(owner, "CNAME", target), do)
             self._wildcard(reply, target, do)
+        elif owner == f"dangling.{APEX}":
+            target = f"none.{APEX}"
+            self._add(reply.answer, self._set(owner, "CNAME", target), do)
+            if kind != "CNAME":
+                reply.set_rcode(dns.rcode.NXDOMAIN)
+                self._deny(reply, APEX, "SOA NS DNSKEY RRSIG NSEC", do)
         elif owner.endswith(f".wild.{APEX}") and kind == "A":
             self._wildcard(reply, owner, do)
         elif owner in (f"www.{APEX}", f"bogus.{APEX}", f"naked.{APEX}"):
@@ -119,8 +125,10 @@ class SignedZone:
             for data in rrset:
                 copy.add(data)
             reply.answer.append(copy)
-        # Proof that no record with the exact name exists.
-        nsec = self._set(f"*.wild.{APEX}", "NSEC", f"{APEX} A RRSIG NSEC")
+        # Proof that no record with the exact name exists. The name zzz exists.
+        exists = owner == f"zzz.wild.{APEX}"
+        last = f"{'zzz' if exists else '*'}.wild.{APEX}"
+        nsec = self._set(last, "NSEC", f"{APEX} A RRSIG NSEC")
         self._add(reply.authority, nsec, do)
 
     def _deny(
