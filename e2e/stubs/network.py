@@ -3,7 +3,9 @@
 import socket
 import struct
 
-NEW_ADDRESS, NEW_NEIGHBOR = 20, 28
+NEW_LINK, NEW_ADDRESS, NEW_NEIGHBOR = 16, 20, 28
+# The interface of the neighbors. Docker can turn off IPv6 on its own one.
+INTERFACE = "neighbors"
 # Request, acknowledge, create, and replace.
 FLAGS = 0x1 | 0x4 | 0x400 | 0x100
 PERMANENT = 0x80
@@ -27,6 +29,19 @@ def change(kind: int, body: bytes) -> None:
         raise OSError(code, "the kernel refused the change")
 
 
+def add_interface() -> int:
+    """Return the number of the interface. Make it if it does not exist."""
+    names = [name for _, name in socket.if_nameindex()]
+    if INTERFACE not in names:
+        # Change only the first flag: the interface is up.
+        body = struct.pack("=BxHiII", socket.AF_UNSPEC, 0, 0, 1, 1)
+        kind = attribute(18, attribute(1, b"veth"))
+        change(
+            NEW_LINK, body + attribute(3, INTERFACE.encode() + b"\0") + kind
+        )
+    return socket.if_nametoindex(INTERFACE)
+
+
 def add_address(address: str) -> None:
     """Give the container one more IPv6 address."""
     body = struct.pack("=BBBBI", socket.AF_INET6, 128, 0, 0, 1)
@@ -41,7 +56,7 @@ def add_neighbor(address: str, mac: str) -> None:
     body = struct.pack(
         "=BxxxiHBB",
         socket.AF_INET6,
-        socket.if_nametoindex("eth0"),
+        add_interface(),
         PERMANENT,
         0,
         1,
