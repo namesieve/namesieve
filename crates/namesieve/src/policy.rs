@@ -64,6 +64,7 @@ fn cost(key: &DNSKEY) -> u32 {
     match key.algorithm() {
         Algorithm::ECDSAP256SHA256 | Algorithm::ED25519 => 1,
         Algorithm::ECDSAP384SHA384 => 10,
+        Algorithm::ED448 => 20,
         // RSA: the owner of the key selects its size and exponent.
         _ if key.public_key().public_bytes().len() > 520 => 10,
         _ => 3,
@@ -209,7 +210,7 @@ pub mod tests {
     use super::*;
     use hickory_resolver::proto::dnssec::crypto::EcdsaSigningKey;
     use hickory_resolver::proto::dnssec::rdata::SigInput;
-    use hickory_resolver::proto::dnssec::{DnssecSigner, SigningKey};
+    use hickory_resolver::proto::dnssec::{DnssecSigner, PublicKeyBuf, SigningKey};
     use hickory_resolver::proto::rr::RecordSet;
     use hickory_resolver::proto::rr::rdata::A;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -286,7 +287,7 @@ pub mod tests {
         let good = Key::new("example.").sign(&set, 0);
         let all = [
             Key::new("example.").sign(&set, 2),
-            changed(&good, |input| input.algorithm = Algorithm::Unknown(16)),
+            changed(&good, |input| input.algorithm = Algorithm::Unknown(17)),
             changed(&good, |input| input.signer_name = name("other.")),
             // The parent zone does not contain the set.
             Key::new(".").sign(&set, 0),
@@ -329,6 +330,14 @@ pub mod tests {
         assert!(!is_valid(&good, &set, &other, &work).unwrap());
         assert_eq!(work.used(), 20);
         assert!(is_valid(&good, &set, &keys, &work).is_err());
+    }
+
+    #[test]
+    fn an_ed448_check_costs_more_than_p384() {
+        let key =
+            |algorithm, length| DNSKEY::new(true, true, false, PublicKeyBuf::new(vec![1; length], algorithm));
+        assert_eq!(cost(&key(Algorithm::ECDSAP384SHA384, 96)), 10);
+        assert_eq!(cost(&key(Algorithm::ED448, 57)), 20);
     }
 
     #[test]
@@ -388,7 +397,7 @@ pub mod tests {
     fn a_zone_with_only_rsasha1_has_no_usable_ds_record() {
         let ds = |algorithm| DS::new(1, algorithm, DigestType::SHA256, vec![0; 32]);
         let (old, new, unknown) =
-            (ds(Algorithm::RSASHA1), ds(Algorithm::RSASHA256), ds(Algorithm::Unknown(16)));
+            (ds(Algorithm::RSASHA1), ds(Algorithm::RSASHA256), ds(Algorithm::Unknown(17)));
         assert!(is_only_sha1(&[&old]) && is_only_sha1(&[&old, &unknown]));
         assert!(!is_only_sha1(&[&old, &new]) && is_usable(&[&old, &new]));
         assert!(!is_only_sha1(&[&unknown]) && !is_usable(&[&unknown]));

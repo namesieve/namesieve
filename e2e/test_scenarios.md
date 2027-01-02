@@ -2382,6 +2382,19 @@ The server validates the answers of the upstream.
 - When a client asks for a name in each zone
 - Then the replies have the address and no AD flag
 
+#### Validate a zone with ED448.
+
+- Given a zone with ED448 and good or expired signatures
+- When a client asks for a name in it
+- Then the reply has the AD flag if the signature is good
+- And it is SERVFAIL if the signature is expired
+
+#### Refuse a wrong ED448 signature.
+
+- Given a zone with ED448 whose addresses the parent zone signed
+- When a client asks for a name in it
+- Then the reply is SERVFAIL
+
 #### Do not accept a false DS set for RSASHA1.
 
 - Given a DS set for RSASHA1 without a signature

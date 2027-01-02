@@ -420,6 +420,35 @@ class TestDnssec(UpstreamBaseTestCase):
             self.then_answers_are(ADDRESS)
             self.then_authentic(False)
 
+    @pytest.mark.parametrize(
+        "lifetime, code", [(3600, "NOERROR"), (-60, "SERVFAIL")]
+    )
+    def test_ed448_zone(self, lifetime: int, code: str) -> None:
+        """Validate a zone with ED448.
+
+        Given a zone with ED448 and good or expired signatures
+        When a client asks for a name in it
+        Then the reply has the AD flag if the signature is good
+        And it is SERVFAIL if the signature is expired
+        """
+        child = self.serve_child("child", algorithm="ED448")
+        child.lifetime = lifetime
+        self.when_query("www.child.signed.test", ad=True)
+        self.then_code_is(code)
+        self.then_authentic(code == "NOERROR")
+
+    def test_false_ed448_signature(self) -> None:
+        """Refuse a wrong ED448 signature.
+
+        Given a zone with ED448 whose addresses the parent zone signed
+        When a client asks for a name in it
+        Then the reply is SERVFAIL
+        """
+        child = self.serve_child("child", algorithm="ED448")
+        child.parent_signs = True
+        self.when_query("www.child.signed.test")
+        self.then_code_is("SERVFAIL")
+
     def test_false_ds_record_for_rsasha1(self) -> None:
         """Do not accept a false DS set for RSASHA1.
 
