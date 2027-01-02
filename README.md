@@ -80,6 +80,8 @@ With `[update]`, [`namesieve-update.timer`](deploy/systemd/namesieve-update.time
 
 ## Releases
 
+All releases are alpha releases for now: the config and the behavior can change between two versions. GitHub shows them as pre-releases.
+
 The [releases](https://github.com/namesieve/namesieve/releases) have these programs for Debian 13 or later:
 
 | File | Computer |
@@ -87,7 +89,7 @@ The [releases](https://github.com/namesieve/namesieve/releases) have these progr
 | `namesieve-<version>-x86_64-linux-gnu` | 64-bit Intel and AMD |
 | `namesieve-<version>-aarch64-linux-gnu` | 64-bit ARM, for example a Raspberry Pi 4. |
 
-A release also has the systemd unit and `namesieve-<version>-licenses.tar.gz`, with the licenses of the dependencies.
+A release also has the systemd unit and `namesieve-<version>-licenses.tar.gz`, with the license of namesieve and those of the dependencies.
 
 ### On a Raspberry Pi 4
 
@@ -141,6 +143,8 @@ Developed in a private repository since December 2026, with the help of AI tools
 Report a security problem with the private vulnerability report of GitHub: open the Security tab of this repository and select "Report a vulnerability". Do not open a public issue for it.
 
 ## License
+
+Copyright (C) 2026-2027 spudster23, the author of namesieve. See [NOTICE](NOTICE).
 
 namesieve is free software under the [GNU Affero General Public License 3.0](LICENSE) (`AGPL-3.0-only`).
 

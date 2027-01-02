@@ -20,7 +20,7 @@ licenses() {
     name=namesieve-$BUILD_VERSION-licenses
     work=$(mktemp -d)
     mkdir "$work/$name"
-    cp LICENSE "$work/$name/"
+    cp LICENSE NOTICE "$work/$name/"
     mkdir "$work/$name/rust-library"
     cp -r "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$(rustc --print sysroot)/share/doc/rust/licenses" \
         "$work/$name/rust-library/"

@@ -661,13 +661,14 @@ The owner starts a release by hand on `main` (`.github/workflows/release.yml`). 
 |---|---|
 | Version | `<major>.<minor>` from `Cargo.toml`, then the number of merges on `main`. It goes up with each merge, so releases skip numbers. |
 | Files | The programs for `x86_64` and `aarch64`, the systemd unit, the licenses, `SHA256SUMS` and `SHA256SUMS.sig` |
-| Licenses | The license and notice files of each crate and of the Rust library. A crate without such a file stops the build. |
+| Licenses | `LICENSE` and `NOTICE` of namesieve, and the license and notice files of each crate and of the Rust library. A crate without such a file stops the build. |
 | Signature | ML-DSA-87 (post-quantum) on `SHA256SUMS`. The version is in each file name, so the signature of an old release does not fit a new version. |
 | Private key | A secret of the GitHub environment `release`. It is not in this repo. |
 | Public key | `deploy/release.pub.pem`. Take it from this repo, not from a release. |
 | Kept releases | All. The tags are protected, and a published release cannot change. |
 
 - A release is a draft until it has all files.
+- Each release is an alpha release for now. GitHub marks it as a pre-release, so the updater does not install it on its own. Without `update.pin`, a run fails with status 404 until there is a stable release. To install an alpha release from GitHub, set `update.pin` to its version.
 - Each program is built and tested on a computer of its own type. There is no cross compiler and no emulator. The programs have no settings for one CPU.
 - The unit tests use a debug build. The end-to-end tests use the program of the release. If one fails, there is no release.
 - The build jobs run code of dependencies. They get no key, and a token that can only read. The publish job runs on a different computer, and runs no code of a dependency. It takes only the files of the release from the build jobs, by their exact names.

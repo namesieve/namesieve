@@ -68,7 +68,10 @@ jobs:
       - run: make release-sign
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-      # The release is a draft until it has all files.
-      - run: gh release create "v$(sh scripts/ci/version.sh)" signed/* --target "$GITHUB_SHA" --generate-notes
+      # The release is a draft until it has all files. Remove `--prerelease` and "(alpha)" for the first stable release.
+      - run: |
+          version=$(sh scripts/ci/version.sh)
+          gh release create "v$version" signed/* --target "$GITHUB_SHA" --generate-notes \
+            --prerelease --title "namesieve $version (alpha)"
         env:
           GH_TOKEN: ${{ github.token }}
