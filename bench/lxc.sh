@@ -72,7 +72,9 @@ systemctl enable -q --now namesieve'
 unit() {
     local id
     id=$(ct_id rust)
-    wait_dns "$(ct_ip rust)"
+    # `set -e` is off here too, as in `up_pihole`.
+    build_dnsperf || return 1
+    wait_dns "$(ct_ip rust)" || return 1
     in_ct "$id" 'main() { systemctl show -P MainPID namesieve; }
 systemd-analyze verify /etc/systemd/system/namesieve.service
 systemd-analyze security --no-pager namesieve | tail -1
@@ -88,9 +90,9 @@ echo "memory peak with a reload: $(($(systemctl show -P MemoryPeak namesieve) >>
 kill -KILL "$first"
 sleep 5
 systemctl is-active namesieve
-[ "$(main)" != "$first" ]'
-    wait_dns "$(ct_ip rust)"
-    in_ct "$id" 'namesieve lights-out --config /etc/namesieve/config.toml >/dev/null'
+[ "$(main)" != "$first" ]' || return 1
+    wait_dns "$(ct_ip rust)" || return 1
+    in_ct "$id" 'namesieve lights-out --config /etc/namesieve/config.toml >/dev/null' || return 1
     echo "the unit is correct"
 }
 
@@ -129,6 +131,10 @@ wait_dns() {
     done
     echo "$1 does not answer all names" >&2
     return 1
+}
+
+build_dnsperf() {
+    timeout 600 docker build -q -t namesieve-dnsperf - <"$here/dnsperf.Dockerfile" >/dev/null
 }
 
 dnsperf_run() {
@@ -170,7 +176,7 @@ measure_one() {
 }
 
 measure() {
-    timeout 600 docker build -q -t namesieve-dnsperf - <"$here/dnsperf.Dockerfile" >/dev/null
+    build_dnsperf
     measure_one pihole
     measure_one rust
 }
