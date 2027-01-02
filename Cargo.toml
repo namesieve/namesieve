@@ -22,7 +22,7 @@ codegen-units = 1
 # Our fork of `hickory` 0.26.4 with fixes for RFC 4035, sections 5.3.1 and 5.3.4, and with ED448. See "DNSSEC" in docs/design.md.
 # All crates come from the fork, because they share the types of `hickory-proto`.
 [patch.crates-io]
-hickory-net = { git = "https://github.com/namesieve/hickory-dns", rev = "838bc67678e07a029aebe86a27657e9ca89cddd6" }
-hickory-proto = { git = "https://github.com/namesieve/hickory-dns", rev = "838bc67678e07a029aebe86a27657e9ca89cddd6" }
-hickory-resolver = { git = "https://github.com/namesieve/hickory-dns", rev = "838bc67678e07a029aebe86a27657e9ca89cddd6" }
-hickory-server = { git = "https://github.com/namesieve/hickory-dns", rev = "838bc67678e07a029aebe86a27657e9ca89cddd6" }
+hickory-net = { git = "https://github.com/namesieve/hickory-dns", rev = "1fe0c4d30806957444a4b83afb470e187232c716" }
+hickory-proto = { git = "https://github.com/namesieve/hickory-dns", rev = "1fe0c4d30806957444a4b83afb470e187232c716" }
+hickory-resolver = { git = "https://github.com/namesieve/hickory-dns", rev = "1fe0c4d30806957444a4b83afb470e187232c716" }
+hickory-server = { git = "https://github.com/namesieve/hickory-dns", rev = "1fe0c4d30806957444a4b83afb470e187232c716" }

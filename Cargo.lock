@@ -694,7 +694,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "hickory-net"
 version = "0.26.4"
-source = "git+https://github.com/namesieve/hickory-dns?rev=838bc67678e07a029aebe86a27657e9ca89cddd6#838bc67678e07a029aebe86a27657e9ca89cddd6"
+source = "git+https://github.com/namesieve/hickory-dns?rev=1fe0c4d30806957444a4b83afb470e187232c716#1fe0c4d30806957444a4b83afb470e187232c716"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -727,7 +727,7 @@ dependencies = [
 [[package]]
 name = "hickory-proto"
 version = "0.26.4"
-source = "git+https://github.com/namesieve/hickory-dns?rev=838bc67678e07a029aebe86a27657e9ca89cddd6#838bc67678e07a029aebe86a27657e9ca89cddd6"
+source = "git+https://github.com/namesieve/hickory-dns?rev=1fe0c4d30806957444a4b83afb470e187232c716#1fe0c4d30806957444a4b83afb470e187232c716"
 dependencies = [
  "bitflags",
  "data-encoding",
@@ -751,7 +751,7 @@ dependencies = [
 [[package]]
 name = "hickory-resolver"
 version = "0.26.4"
-source = "git+https://github.com/namesieve/hickory-dns?rev=838bc67678e07a029aebe86a27657e9ca89cddd6#838bc67678e07a029aebe86a27657e9ca89cddd6"
+source = "git+https://github.com/namesieve/hickory-dns?rev=1fe0c4d30806957444a4b83afb470e187232c716#1fe0c4d30806957444a4b83afb470e187232c716"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -780,7 +780,7 @@ dependencies = [
 [[package]]
 name = "hickory-server"
 version = "0.26.4"
-source = "git+https://github.com/namesieve/hickory-dns?rev=838bc67678e07a029aebe86a27657e9ca89cddd6#838bc67678e07a029aebe86a27657e9ca89cddd6"
+source = "git+https://github.com/namesieve/hickory-dns?rev=1fe0c4d30806957444a4b83afb470e187232c716#1fe0c4d30806957444a4b83afb470e187232c716"
 dependencies = [
  "async-trait",
  "bytes",
