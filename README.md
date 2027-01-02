@@ -13,26 +13,26 @@ It answers DNS queries: block decisions, local records and their PTR records, lo
 
 ## Compared with Pi-hole
 
-Measured 2026-12-26. Both servers ran in an LXC with 1 core and 512 MiB, each with `unbound` as the local resolver. Both had the settings of a typical Pi-hole (12 lists, 1.9 million domains, DHCP off). One of the lists was not available, for both servers. Pi-hole had its rate limit off. The host runs Proxmox VE on an 8-core AMD Ryzen 7 CPU. Pi-hole was core v6.7 and FTL v6.9.1; the script installs the latest release.
+Measured 2027-01-02 with `namesieve` 0.2.20. Both servers ran in an LXC with 1 core and 512 MiB, each with `unbound` as the local resolver. Both had the settings of a typical Pi-hole (12 lists, 1.8 million domains, DNSSEC validation on, DHCP off). One of the lists was not available, for both servers. Pi-hole had its rate limit off. The host runs Proxmox VE on an 8-core AMD Ryzen 7 CPU. Pi-hole was core v6.7 and FTL v6.9.1; the script installs the latest release.
 
 `dnsperf` sent the load from a second machine on the same network: 90 popular names and 10 blocked names over UDP, after a warm-up. Each speed and latency value is the median of 3 runs, with the range. Each memory value is one measurement. `namesieve` ran with the unit in `deploy/systemd`, and with `dns.udp_replies_per_second = 0`, because all queries came from one address. In the load test, the rate limit of `journald` dropped most lines of its query log.
 
 | Measure | namesieve | Pi-hole |
 |---|---|---|
-| Queries per second | **67 000** (66 000 to 68 000) | 25 000 (24 000 to 27 000) |
-| Latency p50 at 25 queries per second | 0.21 ms (0.21 to 0.23) | 0.21 ms (0.21 to 0.22) |
-| Latency p99 at 25 queries per second | **0.60 ms** (0.58 to 0.63) | 1.02 ms (0.85 to 1.03) |
-| Memory of the LXC after the warm-up | 120 MiB | 124 MiB |
-| Memory of the LXC after the load test | **120 MiB**, no swap | 431 MiB, plus 144 MiB of swap |
+| Queries per second | **67 000** (67 000 to 68 000) | 28 000 (19 000 to 29 000) |
+| Latency p50 at 25 queries per second | 0.23 ms (0.22 to 0.23) | 0.23 ms (0.20 to 0.23) |
+| Latency p99 at 25 queries per second | 0.50 ms (0.43 to 0.57) | 0.55 ms (0.41 to 1.78) |
+| Memory of the LXC after the warm-up | 117 MiB | 118 MiB |
+| Memory of the LXC after the load test | **119 MiB**, no swap | 444 MiB, plus 121 MiB of swap |
 
-The memory values do not include the file cache. A reload of the lists had a peak of 207 MiB in `namesieve`. The load test sends much more traffic than a small network does.
+The memory values do not include the file cache. A reload of the lists had a peak of 212 to 224 MiB in `namesieve`, with the file cache. The load test sends much more traffic than a small network does.
 
 | | namesieve | Pi-hole |
 |---|---|---|
 | Pros | DNSSEC signing of local records. DNS over TLS for clients and upstream. TLS 1.3 only, and post-quantum only except for list downloads. Prometheus metrics. Flat memory. Protection against DNS rebinding, on by default. Limits for the connections and the UDP replies of each client. | Web UI and REST API. DHCP server. Rules by MAC address with no other server. Rate limit for each client. |
 | Cons | No web UI, no DHCP. | No DNSSEC signing. No DNS over TLS for clients. |
 
-**Blocking.** The two made the same decision in each group for 942 names from the StevenBlack and OISD lists, and for 200 names from the `hole.cert.pl` list.
+**Blocking.** The two made the same decision in each group for 942 names from the StevenBlack and OISD lists, and for 199 names from the `hole.cert.pl` list.
 
 To run it again, make the zip file in the Pi-hole web UI (Settings, Teleporter) and unpack it outside the repository. The script makes two containers on the Proxmox VE host.
 
@@ -93,17 +93,27 @@ A release also has the systemd unit and `namesieve-<version>-licenses.tar.gz`, w
 
 ### On a Raspberry Pi 4
 
-Measured on a Raspberry Pi 4 (test hardware) with Debian 13, on 2026-12-26 and 2026-12-27. One instance served a small test network there, with 11 lists. No load test ran on this board, so there is no maximum rate.
+Load test on 2027-01-02 with `namesieve` 0.2.20, on a Raspberry Pi 4 with Debian 13. The settings and the names were the same as in the comparison with Pi-hole. The server had one core of the CPU and a low priority, because the board also did other work. `dnsperf` ran on two other cores of the same board. So the latency has no network time: do not compare it with the values above. Each speed and latency value is the median of 3 runs, with the range.
 
 | Measure | Result |
 |---|---|
-| Memory of the process | 72 MiB |
+| Queries per second, on one core | 16 600 (16 400 to 17 100) |
+| Latency p50 at 25 queries per second | 0.56 ms (0.52 to 0.68) |
+| Latency p99 at 25 queries per second | 0.86 ms (0.80 to 0.90) |
+| Memory of the process after the warm-up | 77 MiB |
+| Memory of the process after the load test | 77 MiB, no swap |
+| Largest memory of the process in a reload of the lists | 202 MiB |
+
+Measured on 2026-12-26 and 2026-12-27, on the same type of board. One instance served a small test network, with 11 lists.
+
+| Measure | Result |
+|---|---|
 | CPU in the first 35 minutes, with the start | 0.75% of one core |
 | AES-256-GCM, messages of 512 bytes | 42 MB/s on one core |
 | ChaCha20-Poly1305, messages of 512 bytes | 248 MB/s on one core |
 | ECDSA P-384 signatures | 932 each second on one core |
 
-`openssl speed` measured the last three rows. The CPU has no AES instructions, but this has little effect in a small network: 1000 encrypted messages each second use about 1.2% of one core.
+`openssl speed` measured the last three rows of this table. The CPU has no AES instructions, but this has little effect in a small network: 1000 encrypted messages each second use about 1.2% of one core.
 
 ### Check the files of a release
 
