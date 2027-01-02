@@ -128,6 +128,18 @@ mod tests {
         assert!(parse_time("2028-02-29").is_some());
     }
 
+    #[test]
+    fn a_time_past_its_limit_is_wrong() {
+        for month in ["04", "06", "09", "11"] {
+            assert!(parse_time(&format!("2027-{month}-30")).is_some(), "{month}");
+            assert_eq!(parse_time(&format!("2027-{month}-31")), None, "{month}");
+        }
+        assert!(parse_time("2027-01-31T23:59:59Z").is_some());
+        for time in ["24:00:00", "12:60:00", "12:00:60"] {
+            assert_eq!(parse_time(&format!("2027-01-31T{time}Z")), None, "{time}");
+        }
+    }
+
     type Checked = (Vec<(String, Option<u64>)>, Vec<String>, Vec<String>);
 
     /// The anchors, the errors and the warnings for the entries at the time `now`.
@@ -166,6 +178,8 @@ mod tests {
         assert!(warnings[0].contains("a.example ended"), "{warnings:?}");
         // An entry without an end keeps the domain.
         assert!(run(&[TIMED, "\"a.example\""], end).2.is_empty());
+        // The same is true for an entry with a later end.
+        assert!(run(&[TIMED, "{ domain = \"a.example\", until = \"2027-02-01\" }"], end).2.is_empty());
     }
 
     #[test]

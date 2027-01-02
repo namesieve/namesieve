@@ -14,7 +14,7 @@ pub fn run(path: &Path) -> Result<String, String> {
     Ok(format!(
         "config is valid: {} groups, {} clients, {} lists, {} rules\n",
         config.group_count(),
-        config.clients().len(),
+        config.clients().count(),
         config.lists().len(),
         config.rules().len(),
     ))

@@ -150,6 +150,9 @@ mod tests {
         assert_eq!(net("in-addr.arpa").as_deref(), Some("0.0.0.0/0"));
         assert_eq!(net("c.f.ip6.arpa").as_deref(), Some("fc00::/8"));
         assert_eq!(net("8.b.d.0.1.0.0.2.ip6.arpa").as_deref(), Some("2001:db8::/32"));
+        let address = format!("1.{}8.b.d.0.1.0.0.2.ip6.arpa", "0.".repeat(23));
+        assert_eq!(net(&address).as_deref(), Some("2001:db8::1/128"));
+        assert_eq!(net(&format!("0.{address}")), None);
         assert_eq!(net("example"), None);
         assert_eq!(net("1.2.3.4.5.in-addr.arpa"), None);
         assert_eq!(net("x.10.in-addr.arpa"), None);

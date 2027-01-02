@@ -278,6 +278,13 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_has_its_end_time() {
+        let reply =
+            br#"{"leases":[{"expires":1000,"hwaddr":"02:00:00:00:00:01","ip":"192.0.2.1","name":"tv"}]}"#;
+        assert_eq!(parse_leases(reply).unwrap()[0].expires, Some(1000));
+    }
+
+    #[test]
     fn removes_leases_ten_minutes_after_they_end() {
         let mac = "02:00:00:00:00:01".parse().ok();
         let lease = [Device { ip: Some(ip("192.0.2.1")), mac, name: None, expires: Some(1000) }];
