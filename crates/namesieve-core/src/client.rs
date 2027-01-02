@@ -93,13 +93,8 @@ impl ClientTable {
     }
 
     /// Number of configured clients.
-    pub fn len(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.subnets.len() + self.macs.len()
-    }
-
-    /// True if no client is configured.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 

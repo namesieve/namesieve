@@ -419,3 +419,61 @@ fn put(records: &mut LocalRecords, value: &Value, owner: &str, errors: &mut Vec<
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// One value of each kind that is not a CNAME.
+    const VALUES: [&str; 4] = [
+        "ip = '192.0.2.1'",
+        "txt = 'text'",
+        "srv = { port = 1, target = 'nas.example' }",
+        "mx = '10 mail.example.'",
+    ];
+
+    /// The records of `a.example`, with one `[[records]]` entry for each text.
+    fn records(entries: &[&str]) -> Result<LocalRecords, String> {
+        let entries: String =
+            entries.iter().map(|entry| format!("[[records]]\nname = 'a.example'\n{entry}\n")).collect();
+        let config = Config::parse(&format!("[groups.default]\n{entries}")).map_err(|e| e.to_string())?;
+        Ok(config.local_records("a.example").unwrap().clone())
+    }
+
+    #[test]
+    fn a_cname_is_the_only_record_of_its_name() {
+        let cname = "cname = 'b.example'";
+        for value in VALUES {
+            for entries in [[value, cname], [cname, value]] {
+                let error = records(&entries).unwrap_err();
+                assert!(error.contains("must be the only record"), "{entries:?}: {error}");
+            }
+        }
+        assert!(records(&[cname, "cname = 'c.example'"]).unwrap_err().contains("must be the only record"));
+        assert_eq!(records(&[cname, cname]).unwrap().cname.as_deref(), Some("b.example"));
+    }
+
+    #[test]
+    fn a_value_that_is_there_stays_one_time() {
+        for value in VALUES {
+            assert_eq!(records(&[value, value]), records(&[value]), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_entry_has_one_value() {
+        let error = records(&["ip = '192.0.2.1'\nmx = '10 mail.example.'\ncaa = '0 issue \"ca.example\"'"]);
+        assert!(error.unwrap_err().contains("set exactly one value"));
+    }
+
+    #[test]
+    fn a_text_in_quotes_is_part_of_one_word() {
+        assert_eq!(words(r#"0 issue "a; (b) c""#), Ok(vec!["0", "issue", r#""a; (b) c""#]));
+        // An escaped quote does not end the text.
+        assert_eq!(words(r#""a\" ; b" c"#), Ok(vec![r#""a\" ; b""#, "c"]));
+        // The second backslash is the escaped one, so the quote ends the text.
+        assert_eq!(words(r#""a\\" b"#), Ok(vec![r#""a\\""#, "b"]));
+        assert!(words(r#""a" ; b"#).is_err());
+    }
+}

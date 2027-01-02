@@ -41,11 +41,6 @@ impl FromIterator<GroupId> for GroupSet {
 }
 
 impl GroupSet {
-    /// True if the set has the group.
-    pub fn contains(&self, id: GroupId) -> bool {
-        self.0.contains(&id)
-    }
-
     /// True if the two sets have a group in common.
     pub fn intersects(&self, other: &GroupSet) -> bool {
         !self.0.is_disjoint(&other.0)
@@ -1579,13 +1574,13 @@ mod tests {
         let adults = config.group_id("adults").unwrap();
         assert_eq!(config.group_name(adults), "adults");
         assert_eq!(config.group_count(), 2);
-        assert_eq!(config.clients().len(), 2);
+        assert_eq!(config.clients().count(), 2);
         let [hosts, allow] = config.lists() else { panic!("two lists") };
         assert_eq!(hosts.source, ListSource::Url("https://lists.example/hosts".into()));
         assert_eq!(hosts.action, ListAction::Block);
         assert_eq!(allow.source, ListSource::Path("lists/allow.txt".into()));
         assert_eq!(allow.action, ListAction::Allow);
-        assert!(allow.groups.contains(adults));
+        assert_eq!(allow.groups, [adults].into_iter().collect());
         let [deny, permit] = config.rules() else { panic!("two rules") };
         assert!(matches!(&deny.matcher, Matcher::Regex(r) if r.is_match("A.BLOCKED.example")));
         assert!(matches!(&permit.matcher, Matcher::Exact(n) if n == "ok.example"));
@@ -1879,6 +1874,26 @@ mod tests {
             let text = parse(value).unwrap_err().to_string();
             assert!(text.contains(error), "{error} is not in: {text}");
         }
+    }
+
+    #[test]
+    fn a_tls_certificate_needs_an_address() {
+        let text = "[groups.default]\n[dns]\ntls_certificate = \"cert.pem\"\ntls_key = \"key.pem\"\n";
+        let error = Config::parse(text).unwrap_err().to_string();
+        assert!(error.contains("needs dns.tls_listen"), "{error}");
+    }
+
+    #[test]
+    fn only_a_password_over_http_gives_a_warning() {
+        let warns = |lines: &str| {
+            let text = format!("[groups.default]\n[leases]\nsource = \"pihole\"\n{lines}");
+            let config = Config::parse(&text).unwrap();
+            config.warnings().iter().any(|w| w.contains("clear text"))
+        };
+        let password = "password_file = \"password\"\n";
+        assert!(warns(&format!("url = \"http://pihole.example/api\"\n{password}")));
+        assert!(!warns(&format!("url = \"https://pihole.example/api\"\n{password}")));
+        assert!(!warns("url = \"http://pihole.example/api\"\n"));
     }
 
     #[test]
