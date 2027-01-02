@@ -8,7 +8,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 import dns.rrset
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, rsa
 
 APEX = "signed.test."
 SOA = f"ns.{APEX} admin.{APEX} 1 3600 600 86400 30"
@@ -211,6 +211,8 @@ def make_key(algorithm: str) -> tuple:
         key = rsa.generate_private_key(65537, 2048)
     elif algorithm == "ECDSAP384SHA384":
         key = ec.generate_private_key(ec.SECP384R1())
+    elif algorithm == "ED448":
+        key = ed448.Ed448PrivateKey.generate()
     else:
         key = ec.generate_private_key(ec.SECP256R1())
     number = dns.dnssec.Algorithm.from_text(algorithm)

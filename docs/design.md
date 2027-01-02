@@ -546,9 +546,9 @@ RFC 4035, section 5.3.3: a hostile zone can use much CPU, with false signatures 
 
 - `namesieve` looks at each upstream reply before `hickory`. A record set with more than one signature keeps one: the first that a key of the signer made. Thus the work grows only by a constant for each zone. A set with one signature has no additional check.
 - A DNSKEY set keeps all its valid signatures. This check is additional, one time for each query to the upstream. Another record set in the reply to a DNSKEY query keeps the first signature that can be valid, without a check. A question for its keys could wait for itself.
-- All signature checks for one client query share a budget of 500 units, also those for its CNAME targets. A check with P-256 or Ed25519 costs 1 unit, with RSA 3 units, and with P-384 or RSA of more than 4096 bits 10 units. `namesieve` counts its own checks, and the most that `hickory` can do with each DNSKEY reply that it gets. Above the budget, the answer is SERVFAIL, and there is a warning.
+- All signature checks for one client query share a budget of 500 units, also those for its CNAME targets. A check with P-256 or Ed25519 costs 1 unit, with RSA 3 units, and with P-384 or RSA of more than 4096 bits 10 units, and with ED448 20 units. `namesieve` counts its own checks, and the most that `hickory` can do with each DNSKEY reply that it gets. Above the budget, the answer is SERVFAIL, and there is a warning.
 - One reply can cost at most 100 units before `hickory` gets it. This work also counts for the client query.
-- The size of the budget comes from measurements on an x86 computer. One check needs 0.05 ms with P-256, 0.04 ms with Ed25519, 0.02 to 0.07 ms with RSA of 2048 to 4096 bits, and 0.57 ms with P-384. 138 real names needed at most 68 units with a cold cache: deep names, names that do not exist, CNAME chains through some signed zones, two algorithms, `.gov` and `.mil`. Thus a real answer has a margin of 7 times. The most that an attack used was 30 ms of CPU for one query, for each number of zones.
+- The size of the budget comes from measurements on an x86 computer. One check needs 0.05 ms with P-256, 0.04 ms with Ed25519, 0.02 to 0.07 ms with RSA of 2048 to 4096 bits, 0.57 ms with P-384, and 0.9 ms with ED448. 138 real names needed at most 68 units with a cold cache: deep names, names that do not exist, CNAME chains through some signed zones, two algorithms, `.gov` and `.mil`. Thus a real answer has a margin of 7 times. The most that an attack used was 30 ms of CPU for one query, for each number of zones.
 - NSEC3 with more than 150 iterations gives SERVFAIL. There is one limit, as RFC 9276, section 4 asks. A second, lower limit for an answer that is not secure lets an attacker who changes replies remove the AD flag. The limit 150 keeps each zone that was valid before.
 - The validations have their own threads: one less than the CPU cores, but at least one. A flood of bad answers cannot use the threads that answer other queries. With one core, the system divides the time. There is no limit for validations that wait for a name server, so a dead server does not stop other names. The limit for all queries that wait for an upstream still applies. A validation ends after 20 seconds.
 
@@ -571,7 +571,7 @@ This costs one more query for a signed CNAME record without the asked type, for 
 
 ### Our fork of `hickory`
 
-`Cargo.toml` uses [our fork](https://github.com/namesieve/hickory-dns/tree/namesieve-0.26) of `hickory` 0.26.4, fixed to one commit. The fork has the license of `hickory` (MIT or Apache 2.0) and two changes.
+`Cargo.toml` uses [our fork](https://github.com/namesieve/hickory-dns/tree/namesieve-0.26) of `hickory` 0.26.4, fixed to one commit. The fork has the license of `hickory` (MIT or Apache 2.0) and three changes.
 
 The zone of the signer:
 
@@ -584,22 +584,24 @@ Wildcard answers:
 - RFC 4035, section 5.3.4: a record set that comes from a wildcard needs a proof that no closer name exists. `hickory` 0.26.4 refused the correct proof of a zone that uses NSEC. It also did this if the query name has a CNAME record to such a name.
 - The change is the fix of `hickory` ([PR #4055](https://github.com/hickory-dns/hickory-dns/pull/4055), merged 2026-11-06, not in 0.26.4), with the functions of 0.26.4. The next minor release of `hickory` has it. Then do not move this change.
 
+ED448:
+
+- RFC 9904 asks validators to support the signature algorithm ED448 (algorithm 16). `hickory` does not have it, because `ring` and `aws-lc-rs` do not have it. Without it, a zone with only ED448 keys counts as not signed.
+- The fork uses `ed448-goldilocks` of RustCrypto, fixed to one version. It only verifies, so it gets no secret data. `namesieve` does not sign with ED448.
+- Risk: this crate is a pre-release, and nobody has audited it. A fault in it can only affect zones that have an ED448 key.
+
 Trivy checks the versions of the fork as those of `hickory`.
 
-For a new `hickory` release, first look if it has the two rules. Move the change of each rule that it does not have:
+For a new `hickory` release, first look if it has the two rules and ED448. Move each change that it does not have:
 
 1. In a clone of the fork, get the release tag from `hickory-dns/hickory-dns`. Make a new branch `namesieve-<major.minor>` from the tag. For a patch release, add the version to the name of the branch.
-2. Cherry-pick our commits for these rules. Run the tests of `crates/net`, with the tests of the rules in `crates/net/src/dnssec/handle_tests.rs`. Make sure that these tests fail without the change.
+2. Cherry-pick our commits for these changes. Run the tests of `crates/proto` and `crates/net`. The tests of the rules are in `crates/net/src/dnssec/handle_tests.rs`, and the test of ED448 is in `crates/proto/src/dnssec/crypto.rs`. Make sure that these tests fail without the change.
 3. Push the new branch. Do not delete or force-push the old branch: older versions of `namesieve` build from its commits.
 4. In `Cargo.toml`, set the new version of the `hickory` crates and the new `rev` in all lines of `[patch.crates-io]`. Run `make lock`.
 5. Make sure that each `hickory` crate in `Cargo.lock` has the fork as its `source`. If the version of the fork does not match, Cargo gives only a warning (`Patch ... was not used in the crate graph`) and uses the crate without the rules.
-6. Look at "Rules that `hickory` 0.26.4 does not have" and "Known limits" again, and change the version and the links in this section. Run `make ci`.
+6. Look at "Rules that `hickory` 0.26.4 does not have" again, and change the version and the links in this section. Run `make ci`.
 
-If the release has the two rules, remove `[patch.crates-io]` and this section, and run `make lock` and `make ci`. First run the tests of the rules from our commits against the release.
-
-### Known limits
-
-Known limit: `hickory` 0.26.4 does not support the signature algorithm ED448 (algorithm 16, RFC 9904 asks validators to support it). A zone that has only ED448 keys is treated as not signed: its answers are valid and have no AD flag. This is correct for an algorithm that is not known. Add a test and remove this limit when `hickory` supports the algorithm.
+If the release has all three changes, remove `[patch.crates-io]` and this section, and run `make lock` and `make ci`. First run the tests from our commits against the release.
 
 ### Negative trust anchors
 
